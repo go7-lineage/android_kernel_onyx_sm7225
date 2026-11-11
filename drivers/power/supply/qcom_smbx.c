@@ -203,6 +203,8 @@ enum smb_generation {
 #define DCP_CURRENT_UA					1500000
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
 
+#define LIMIT_POLL_MS					30000
+
 #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
@@ -262,6 +264,11 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+
+	struct mutex limit_lock;
+	int limit_start, limit_end;
+	bool limit_stopped;
+	struct delayed_work limit_work;
 };
 
 struct smb_match_data {
@@ -283,6 +290,8 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static bool smb_is_charging(struct smb_chip *chip)
@@ -656,6 +665,87 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 	return -EINVAL;
 }
 
+static int smb_batt_capacity(struct power_supply *psy, void *data)
+{
+	union power_supply_propval val;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY ||
+	    power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &val))
+		return 0;
+
+	*(int *)data = val.intval;
+	return 1;
+}
+
+/*
+ * Stop charging once the battery reaches limit_end and resume at limit_start or below.
+ * The capacity is read here, every LIMIT_POLL_MS while a limit is set and the input is
+ * connected, and the system is kept awake as long as the battery charges towards the limit.
+ */
+static void smb_limit_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(to_delayed_work(work), struct smb_chip, limit_work);
+	int capacity = -1, online = 0, rc;
+	bool stop, changed = false, poll;
+
+	smb_get_prop_usb_online(chip, &online);
+	power_supply_for_each_psy(&capacity, smb_batt_capacity);
+
+	mutex_lock(&chip->limit_lock);
+	stop = chip->limit_stopped;
+	if (chip->limit_end >= 100 || capacity < 0)
+		stop = false;
+	else if (capacity >= chip->limit_end)
+		stop = true;
+	else if (capacity <= chip->limit_start)
+		stop = false;
+	if (stop != chip->limit_stopped) {
+		rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+					CHARGING_ENABLE_CMD_BIT, stop ? 0 : CHARGING_ENABLE_CMD_BIT);
+		if (rc < 0) {
+			dev_err(chip->dev, "Couldn't %s charging: %d\n", stop ? "stop" : "resume", rc);
+		} else {
+			chip->limit_stopped = stop;
+			changed = true;
+			dev_info(chip->dev, "charging %s at %d%%\n", stop ? "stopped" : "resumed",
+				 capacity);
+		}
+	}
+	poll = online && chip->limit_end < 100;
+	if (poll && !chip->limit_stopped)
+		pm_stay_awake(chip->dev);
+	else
+		pm_relax(chip->dev);
+	mutex_unlock(&chip->limit_lock);
+
+	if (changed)
+		power_supply_changed(chip->chg_psy);
+	if (poll)
+		schedule_delayed_work(&chip->limit_work, msecs_to_jiffies(LIMIT_POLL_MS));
+}
+
+static int smb_set_limit(struct smb_chip *chip, bool end, int val)
+{
+	if (val < 0 || val > 100)
+		return -EINVAL;
+	mutex_lock(&chip->limit_lock);
+	if (val == 100) {
+		chip->limit_start = 100;
+		chip->limit_end = 100;
+	} else if (end) {
+		chip->limit_end = max(val, 1);
+		if (chip->limit_start >= chip->limit_end)
+			chip->limit_start = chip->limit_end - 1;
+	} else {
+		chip->limit_start = val;
+		if (chip->limit_end <= val)
+			chip->limit_end = val + 1;
+	}
+	mutex_unlock(&chip->limit_lock);
+	mod_delayed_work(system_wq, &chip->limit_work, 0);
+	return 0;
+}
+
 static int smb_get_property(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     union power_supply_propval *val)
@@ -690,6 +780,12 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		return smb_apsd_get_charger_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = chip->limit_start;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = chip->limit_end;
+		return 0;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -708,6 +804,10 @@ static int smb_set_property(struct power_supply *psy,
 					  USBIN_SUSPEND_BIT, !val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_set_current_limit(chip, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		return smb_set_limit(chip, false, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return smb_set_limit(chip, true, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -720,6 +820,8 @@ static int smb_property_is_writable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return 1;
 	default:
 		return 0;
@@ -755,6 +857,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
+	mod_delayed_work(system_wq, &chip->limit_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -1070,6 +1173,7 @@ static int smb_probe(struct platform_device *pdev)
 	unsigned int charge_enable;
 	unsigned int float_voltage_sel;
 	int float_voltage_uv;
+	unsigned int fcc_ua = 1950000;
 	int rc, irq;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -1078,6 +1182,9 @@ static int smb_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+	chip->limit_start = 100;
+	chip->limit_end = 100;
+	mutex_init(&chip->limit_lock);
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -1137,6 +1244,10 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc->name)
 		return -ENOMEM;
 
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->limit_work, smb_limit_work);
+	if (rc)
+		return rc;
+
 	chip->chg_psy =
 		devm_power_supply_register(chip->dev, desc, &supply_config);
 	if (IS_ERR(chip->chg_psy))
@@ -1147,6 +1258,8 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
+	if (chip->batt_info->constant_charge_current_max_ua > 0)
+		fcc_ua = min_t(unsigned int, fcc_ua, chip->batt_info->constant_charge_current_max_ua);
 	if (chip->batt_info->constant_charge_current_max_ua == -EINVAL)
 		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
 
@@ -1219,7 +1332,7 @@ skip_float_voltage:
 	 * reporting.
 	 */
 	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			  1950000 / chip->current_step_size_ua);
+			  fcc_ua / chip->current_step_size_ua);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
@@ -1238,6 +1351,14 @@ skip_float_voltage:
 	return 0;
 }
 
+static void smb_shutdown(struct platform_device *pdev)
+{
+	struct smb_chip *chip = platform_get_drvdata(pdev);
+
+	smb_set_limit(chip, true, 100);
+	flush_delayed_work(&chip->limit_work);
+}
+
 static const struct of_device_id smb_match_id_table[] = {
 	{ .compatible = "qcom,pmi8998-charger", .data = &pmi8998_match_data },
 	{ .compatible = "qcom,pm660-charger", .data = &pm660_match_data },
@@ -1249,6 +1370,7 @@ MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
+	.shutdown = smb_shutdown,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
