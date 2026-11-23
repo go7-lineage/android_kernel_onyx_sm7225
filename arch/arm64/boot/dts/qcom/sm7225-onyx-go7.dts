@@ -762,8 +762,8 @@
 	connector {
 		compatible = "usb-c-connector";
 
-		power-role = "sink";
-		data-role = "device";
+		power-role = "dual";
+		data-role = "dual";
 		self-powered;
 
 		typec-power-opmode = "default";
@@ -1120,7 +1120,7 @@
 
 &usb_1_dwc3 {
 	maximum-speed = "high-speed";
-	dr_mode = "peripheral";
+	dr_mode = "otg";
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
 };
