@@ -14,6 +14,9 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc/qcom_rproc.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
+#include <linux/unaligned.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/iommu.h>
 
@@ -1349,6 +1352,27 @@ static void ath10k_snoc_quirks_init(struct ath10k *ar)
 		set_bit(ATH10K_SNOC_FLAG_8BIT_HOST_CAP_QUIRK, &ar_snoc->flags);
 }
 
+static int ath10k_snoc_serial_mac_addr(struct ath10k *ar)
+{
+	struct socinfo *info;
+	size_t size;
+
+	if (!of_machine_is_compatible("onyx,go7"))
+		return 0;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (info == ERR_PTR(-EPROBE_DEFER))
+		return -EPROBE_DEFER;
+	if (IS_ERR(info) || size < offsetofend(struct socinfo, serial_num) ||
+	    !info->serial_num)
+		return 0;
+
+	ar->mac_addr[0] = 0x00;
+	ar->mac_addr[1] = 0x0c;
+	put_unaligned_be32(le32_to_cpu(info->serial_num), &ar->mac_addr[2]);
+	return 0;
+}
+
 int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
 {
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
@@ -1749,6 +1773,10 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
 	msa_size = drv_data->msa_size;
 
 	ath10k_snoc_quirks_init(ar);
+
+	ret = ath10k_snoc_serial_mac_addr(ar);
+	if (ret)
+		goto err_core_destroy;
 
 	ret = ath10k_snoc_resource_init(ar);
 	if (ret) {
