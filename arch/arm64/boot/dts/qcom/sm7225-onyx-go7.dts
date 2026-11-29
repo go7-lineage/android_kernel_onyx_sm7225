@@ -506,11 +506,6 @@
 	};
 };
 
-&cdsp {
-	firmware-name = "qcom/sm7225/onyx-go7/cdsp.mbn";
-	status = "okay";
-};
-
 &crypto {
 	status = "disabled";
 };
