@@ -54,6 +54,13 @@ config ATH_REG_DYNAMIC_USER_CERT_TESTING
 	  Say N. This should only be enabled on systems
 	  undergoing certification testing.
 
+config ATH_USER_REGD
+	bool "Do not enforce EEPROM regulatory restrictions"
+	help
+	  Follow the regulatory domain set by user space (the country
+	  code) instead of the one stored in the EEPROM or board data.
+	  Say N unless user space sets the country the device is used in.
+
 source "drivers/net/wireless/ath/ath5k/Kconfig"
 source "drivers/net/wireless/ath/ath9k/Kconfig"
 source "drivers/net/wireless/ath/carl9170/Kconfig"
