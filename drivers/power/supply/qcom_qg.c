@@ -63,6 +63,7 @@
 #define QG_SDAM_VALID_OFFSET		0x46
 #define QG_SDAM_OCV_OFFSET		0x4c /* 4-byte 0x4c-0x4f */
 #define QG_SDAM_TIME_OFFSET		0x54
+#define QG_SDAM_CYCLE_COUNT_OFFSET	0x58
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68 /* 2-byte 0x68-0x69 */
 
 #define QG_FIFO_MAX			8
@@ -76,6 +77,8 @@
 #define QG_SHUTDOWN_TEMP_DELTA		60
 #define QG_JUMP_AFTER_MS		(30 * 60 * 1000)
 #define QG_STEP_MIN_MS			20000
+#define QG_CYCLE_BUCKETS		8
+#define QG_CYCLE_BUCKET_SOC		(256 / QG_CYCLE_BUCKETS)
 
 struct qcom_qg_chip {
 	struct device *dev;
@@ -103,6 +106,11 @@ struct qcom_qg_chip {
 	int ocv_uv;
 	int cc_soc;
 	bool estimating;
+	bool cycles_known;
+	u16 cycles[QG_CYCLE_BUCKETS];
+	u8 cycle_start[QG_CYCLE_BUCKETS];
+	unsigned long cycle_started;
+	int cycle_last;
 };
 
 static const char * const qcom_qg_irq_names[] = { "fifo-done", "good-ocv", "vbat-empty" };
@@ -262,6 +270,61 @@ static void qcom_qg_save(struct qcom_qg_chip *chip, int temp)
 	nvmem_device_write(chip->sdam, QG_SDAM_TIME_OFFSET, 4, buf);
 }
 
+static void qcom_qg_count_cycles(struct qcom_qg_chip *chip, bool shutdown)
+{
+	union power_supply_propval val;
+	bool done, counted = false;
+	int soc, i;
+	u8 buf[2];
+
+	if (!chip->cycles_known ||
+	    power_supply_get_property_from_supplier(chip->batt_psy, POWER_SUPPLY_PROP_ONLINE, &val))
+		return;
+
+	soc = DIV_ROUND_CLOSEST(chip->capacity * 255, 100);
+
+	if (shutdown) {
+		done = val.intval;
+	} else if (!val.intval) {
+		done = true;
+	} else {
+		if (power_supply_get_property_from_supplier(chip->batt_psy,
+							    POWER_SUPPLY_PROP_STATUS, &val))
+			return;
+
+		if (val.intval == POWER_SUPPLY_STATUS_CHARGING) {
+			i = soc / QG_CYCLE_BUCKET_SOC;
+			if (!test_bit(i, &chip->cycle_started) && i != chip->cycle_last) {
+				__set_bit(i, &chip->cycle_started);
+				chip->cycle_start[i] = soc;
+			}
+			return;
+		}
+
+		done = val.intval == POWER_SUPPLY_STATUS_FULL;
+	}
+
+	if (!done)
+		return;
+
+	for_each_set_bit(i, &chip->cycle_started, QG_CYCLE_BUCKETS) {
+		if (soc <= chip->cycle_start[i] + QG_CYCLE_BUCKET_SOC / 2)
+			continue;
+
+		put_unaligned_le16(chip->cycles[i] + 1, buf);
+		if (nvmem_device_write(chip->sdam, QG_SDAM_CYCLE_COUNT_OFFSET + 2 * i,
+				       sizeof(buf), buf) == sizeof(buf)) {
+			WRITE_ONCE(chip->cycles[i], chip->cycles[i] + 1);
+			counted = true;
+		}
+		__clear_bit(i, &chip->cycle_started);
+		chip->cycle_last = i;
+	}
+
+	if (counted)
+		power_supply_changed(chip->batt_psy);
+}
+
 static bool qcom_qg_step_allowed(struct qcom_qg_chip *chip)
 {
 	union power_supply_propval val;
@@ -312,8 +375,10 @@ static void qcom_qg_step_work(struct work_struct *work)
 
 	guard(mutex)(&chip->lock);
 
-	if (time_after_eq(jiffies, chip->step_due))
+	if (time_after_eq(jiffies, chip->step_due)) {
 		qcom_qg_step(chip);
+		qcom_qg_count_cycles(chip, false);
+	}
 }
 
 static void qcom_qg_event(struct qcom_qg_chip *chip, const struct qg_sample *fifo,
@@ -350,6 +415,7 @@ static void qcom_qg_event(struct qcom_qg_chip *chip, const struct qg_sample *fif
 
 	qcom_qg_save(chip, in.temp);
 	qcom_qg_step(chip);
+	qcom_qg_count_cycles(chip, false);
 }
 
 static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
@@ -527,6 +593,27 @@ static int qcom_qg_state_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(qcom_qg_state);
 
+static int qcom_qg_cycles_show(struct seq_file *s, void *unused)
+{
+	struct qcom_qg_chip *chip = s->private;
+	unsigned int i;
+
+	guard(mutex)(&chip->lock);
+
+	if (!chip->cycles_known) {
+		seq_puts(s, "unknown\n");
+		return 0;
+	}
+
+	seq_puts(s, "buckets=");
+	for (i = 0; i < QG_CYCLE_BUCKETS; i++)
+		seq_printf(s, "%s%u", i ? "," : "", chip->cycles[i]);
+	seq_printf(s, " started=%02lx last=%d\n", chip->cycle_started, chip->cycle_last);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_qg_cycles);
+
 static void qcom_qg_debugfs_remove(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -542,6 +629,7 @@ static int qcom_qg_setup_soc(struct platform_device *pdev, struct qcom_qg_chip *
 		.vfloat_uv = info->voltage_max_design_uv,
 		.iterm_ua = -info->charge_term_current_ua,
 	};
+	u8 cycles[2 * QG_CYCLE_BUCKETS];
 	unsigned int i, status;
 	int ret, temp, capacity;
 
@@ -583,6 +671,16 @@ static int qcom_qg_setup_soc(struct platform_device *pdev, struct qcom_qg_chip *
 	chip->cc_soc = chip->soc.v.cc_soc;
 	qcom_qg_save(chip, temp);
 
+	chip->cycle_last = -1;
+	ret = nvmem_device_read(chip->sdam, QG_SDAM_CYCLE_COUNT_OFFSET, sizeof(cycles), cycles);
+	if (ret == sizeof(cycles)) {
+		for (i = 0; i < QG_CYCLE_BUCKETS; i++)
+			chip->cycles[i] = get_unaligned_le16(&cycles[2 * i]);
+		chip->cycles_known = true;
+	} else {
+		dev_warn(chip->dev, "Failed to read the cycle counts: %d\n", ret);
+	}
+
 	return 0;
 }
 
@@ -605,6 +703,7 @@ static int qcom_qg_request_irqs(struct qcom_qg_chip *chip)
 
 	debugfs = debugfs_create_dir("qcom_qg", NULL);
 	debugfs_create_file("state", 0400, debugfs, chip, &qcom_qg_state_fops);
+	debugfs_create_file("cycles", 0400, debugfs, chip, &qcom_qg_cycles_fops);
 	ret = devm_add_action_or_reset(chip->dev, qcom_qg_debugfs_remove, debugfs);
 	if (ret)
 		return ret;
@@ -645,6 +744,21 @@ static int qcom_qg_get_capacity(struct qcom_qg_chip *chip, int *val)
 	return 0;
 }
 
+static int qcom_qg_get_cycle_count(struct qcom_qg_chip *chip, int *val)
+{
+	unsigned int i, sum = 0;
+
+	if (!chip->cycles_known)
+		return -ENODATA;
+
+	for (i = 0; i < QG_CYCLE_BUCKETS; i++)
+		sum += READ_ONCE(chip->cycles[i]);
+
+	*val = sum / QG_CYCLE_BUCKETS;
+
+	return 0;
+}
+
 static int qcom_qg_get_charge_full(struct qcom_qg_chip *chip, int *val)
 {
 	u8 raw[2];
@@ -676,6 +790,7 @@ static enum power_supply_property qcom_qg_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
 
 static int qcom_qg_get_property(struct power_supply *psy,
@@ -762,11 +877,25 @@ static int qcom_qg_get_property(struct power_supply *psy,
 			return ret;
 		val->intval /= 100; /* 1/1000 °C (millidegC) to 1/10 °C */
 		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		ret = qcom_qg_get_cycle_count(chip, &val->intval);
+		if (ret)
+			return ret;
+		break;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
 	}
 	return 0;
+}
+
+static void qcom_qg_external_power_changed(struct power_supply *psy)
+{
+	struct qcom_qg_chip *chip = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&chip->lock);
+
+	qcom_qg_count_cycles(chip, false);
 }
 
 static struct power_supply_desc batt_psy_desc = {
@@ -775,6 +904,7 @@ static struct power_supply_desc batt_psy_desc = {
 	.properties = qcom_qg_props,
 	.num_properties = ARRAY_SIZE(qcom_qg_props),
 	.get_property = qcom_qg_get_property,
+	.external_power_changed = qcom_qg_external_power_changed,
 };
 
 static int qcom_qg_probe(struct platform_device *pdev)
@@ -893,6 +1023,15 @@ static int qcom_qg_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(qcom_qg_pm_ops, qcom_qg_suspend, qcom_qg_resume);
 
+static void qcom_qg_shutdown(struct platform_device *pdev)
+{
+	struct qcom_qg_chip *chip = platform_get_drvdata(pdev);
+
+	guard(mutex)(&chip->lock);
+
+	qcom_qg_count_cycles(chip, true);
+}
+
 static const struct of_device_id qcom_qg_of_match[] = {
 	{ .compatible = "qcom,pm6150-qg", },
 	{ /* sentinel */ },
@@ -906,6 +1045,7 @@ static struct platform_driver qcom_qg_driver = {
 		.pm = pm_sleep_ptr(&qcom_qg_pm_ops),
 	},
 	.probe = qcom_qg_probe,
+	.shutdown = qcom_qg_shutdown,
 };
 
 module_platform_driver(qcom_qg_driver);
