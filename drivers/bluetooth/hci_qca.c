@@ -31,6 +31,8 @@
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
 #include <linux/string_choices.h>
 #include <linux/mutex.h>
 #include <linux/unaligned.h>
@@ -1907,6 +1909,30 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+static void qca_serial_bdaddr(struct hci_dev *hdev)
+{
+	struct socinfo *info;
+	unsigned int i;
+	size_t size;
+	u64 addr;
+
+	if (!IS_REACHABLE(CONFIG_QCOM_SMEM) ||
+	    !of_machine_is_compatible("onyx,go7") ||
+	    !hci_test_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY) ||
+	    bacmp(&hdev->public_addr, BDADDR_ANY) ||
+	    device_property_present(hdev->dev.parent, "local-bd-address"))
+		return;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info) || size < offsetofend(struct socinfo, serial_num) ||
+	    !info->serial_num)
+		return;
+
+	addr = (0x000cULL << 32 | le32_to_cpu(info->serial_num)) + 1;
+	for (i = 0; i < ARRAY_SIZE(hdev->public_addr.b); i++)
+		hdev->public_addr.b[i] = addr >> (8 * i);
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -2077,6 +2103,7 @@ out:
 		hu->hdev->set_bdaddr = qca_set_bdaddr_rome;
 	else
 		hu->hdev->set_bdaddr = qca_set_bdaddr;
+	qca_serial_bdaddr(hdev);
 
 	if (qcadev && qcadev->support_hfp_hw_offload)
 		qca_configure_hfp_offload(hdev);
