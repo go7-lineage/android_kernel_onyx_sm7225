@@ -35,6 +35,8 @@
 #define QG_SUBTYPE_IBAT_5A		0x03
 #define QG_STATUS2_REG			0x09
 #define QG_STATUS2_GOOD_OCV		BIT(1)
+#define QG_STATUS3_REG			0x0a
+#define QG_STATUS3_FIFO_RT_COUNT	GENMASK(3, 0)
 #define QG_INT_RT_STS_REG		0x10
 #define QG_INT_RT_STS_BATTERY_MISSING	BIT(0)
 #define QG_DATA_CTL1_REG		0x41
@@ -54,6 +56,9 @@
 #define QG_S3_GOOD_OCV_V_DATA0_REG	0x74
 #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
 #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
+#define QG_V_ACCUM_DATA0_RT_REG		0x88
+#define QG_I_ACCUM_DATA0_RT_REG		0x8b
+#define QG_ACCUM_CNT_RT_REG		0x8e
 #define QG_V_FIFO0_DATA0_REG		0x90
 #define QG_I_FIFO0_DATA0_REG		0xa0
 #define QG_LAST_ADC_V_DATA0_REG		0xc0 /* 2-byte 0xc0-0xc1 */
@@ -72,6 +77,7 @@
 #define QG_FIFO_SAMPLES			128
 #define QG_FIFO_INTERVAL_MS		100
 #define QG_S3_ENTRY_FIFOS		2
+#define QG_ACCUM_MIN			10
 #define QG_SHUTDOWN_SOC_SECS		(48 * 3600)
 #define QG_SHUTDOWN_SOC_DELTA		30
 #define QG_SHUTDOWN_TEMP_DELTA		60
@@ -100,6 +106,8 @@ struct qcom_qg_chip {
 	unsigned long step_due;
 	ktime_t fifo_time;
 	int fifo_ms;
+	struct qg_sample kept[QG_FIFO_MAX];
+	unsigned int kept_n;
 	int irq[3];
 	int capacity;
 	int target;
@@ -425,39 +433,11 @@ static void qcom_qg_event(struct qcom_qg_chip *chip, const struct qg_sample *fif
 	qcom_qg_count_cycles(chip, false);
 }
 
-static void qcom_qg_good_ocv(struct qcom_qg_chip *chip)
+static int qcom_qg_read_fifo(struct qcom_qg_chip *chip, struct qg_sample *fifo, unsigned int n)
 {
-	unsigned int status;
-	u16 raw;
-
-	lockdep_assert_held(&chip->lock);
-
-	if (regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status) ||
-	    !(status & QG_STATUS2_GOOD_OCV) ||
-	    qcom_qg_read_raw(chip, QG_S3_GOOD_OCV_V_DATA0_REG, &raw))
-		return;
-
-	qcom_qg_event(chip, NULL, 0, -1, qcom_qg_raw_to_uv(raw),
-		      ktime_ms_delta(ktime_get_boottime(), chip->fifo_time) >= QG_JUMP_AFTER_MS);
-}
-
-static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
-{
-	struct qcom_qg_chip *chip = data;
-	struct qg_sample fifo[QG_FIFO_MAX];
 	u8 v[2 * QG_FIFO_MAX], i[2 * QG_FIFO_MAX];
-	unsigned int ctl2, ctl3, n, k;
-	ktime_t now = ktime_get_boottime();
-	s64 delta, nominal;
+	unsigned int ctl2, ctl3, k;
 	int ret;
-
-	guard(mutex)(&chip->lock);
-
-	if (chip->suspended)
-		qcom_qg_good_ocv(chip);
-
-	delta = ktime_ms_delta(now, chip->fifo_time);
-	chip->fifo_time = now;
 
 	ret = regmap_read(chip->regmap, chip->base + QG_S2_NORMAL_MEAS_CTL2_REG, &ctl2);
 	if (!ret)
@@ -465,7 +445,8 @@ static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
 	if (ret)
 		goto err;
 
-	n = FIELD_GET(QG_S2_FIFO_LENGTH, ctl2) + 1;
+	if (!n)
+		n = FIELD_GET(QG_S2_FIFO_LENGTH, ctl2) + 1;
 	ret = regmap_bulk_read(chip->regmap, chip->base + QG_V_FIFO0_DATA0_REG, v, 2 * n);
 	if (!ret)
 		ret = regmap_bulk_read(chip->regmap, chip->base + QG_I_FIFO0_DATA0_REG, i, 2 * n);
@@ -477,7 +458,7 @@ static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
 
 		if (raw_v == QG_FIFO_RESET_VALUE || raw_i == QG_FIFO_RESET_VALUE) {
 			dev_err_ratelimited(chip->dev, "FIFO entry %u is empty\n", k);
-			return IRQ_HANDLED;
+			return -ENODATA;
 		}
 
 		fifo[k].v_uv = qcom_qg_raw_to_uv(raw_v);
@@ -486,16 +467,124 @@ static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
 		fifo[k].interval_ms = ctl3 * 10;
 	}
 
+	return n;
+
+err:
+	dev_err_ratelimited(chip->dev, "Failed to read the FIFO: %d\n", ret);
+
+	return ret;
+}
+
+static bool qcom_qg_read_accumulator(struct qcom_qg_chip *chip, struct qg_sample *sample,
+				     u32 interval_ms)
+{
+	unsigned int count;
+	u8 v[3], i[3];
+	s32 i_sum;
+
+	if (regmap_read(chip->regmap, chip->base + QG_ACCUM_CNT_RT_REG, &count) ||
+	    count < QG_ACCUM_MIN ||
+	    regmap_bulk_read(chip->regmap, chip->base + QG_V_ACCUM_DATA0_RT_REG, v, sizeof(v)) ||
+	    regmap_bulk_read(chip->regmap, chip->base + QG_I_ACCUM_DATA0_RT_REG, i, sizeof(i)))
+		return false;
+
+	i_sum = sign_extend32(get_unaligned_le24(i), 23);
+	sample->v_uv = qcom_qg_raw_to_uv(get_unaligned_le24(v) / count);
+	sample->i_ua = qcom_qg_raw_to_ua(chip, i_sum / (s32)count);
+	sample->count = count;
+	sample->interval_ms = interval_ms;
+
+	return true;
+}
+
+static void qcom_qg_keep_fifo(struct qcom_qg_chip *chip)
+{
+	union power_supply_propval val;
+	unsigned int rt;
+	int ret, release, n;
+
+	chip->kept_n = 0;
+
+	if (power_supply_get_property_from_supplier(chip->batt_psy, POWER_SUPPLY_PROP_STATUS,
+						    &val) ||
+	    val.intval == POWER_SUPPLY_STATUS_CHARGING)
+		return;
+
+	if (regmap_read(chip->regmap, chip->base + QG_STATUS3_REG, &rt))
+		return;
+
+	rt = min_t(unsigned int, FIELD_GET(QG_STATUS3_FIFO_RT_COUNT, rt), QG_FIFO_MAX - 1);
+	if (rt < QG_FIFO_LENGTH - QG_S3_ENTRY_FIFOS)
+		return;
+
+	ret = qcom_qg_hold(chip, true);
+	n = ret ?: qcom_qg_read_fifo(chip, chip->kept, rt);
+	if (n > 0 && qcom_qg_read_accumulator(chip, &chip->kept[n], chip->kept[0].interval_ms))
+		n++;
+	release = qcom_qg_hold(chip, false);
+	if (ret || release)
+		return;
+
+	chip->fifo_time = ktime_get_boottime();
+	if (n > 0)
+		chip->kept_n = n;
+}
+
+static void qcom_qg_flush_kept(struct qcom_qg_chip *chip)
+{
+	unsigned int n = chip->kept_n;
+
+	chip->kept_n = 0;
+	if (n)
+		qcom_qg_event(chip, chip->kept, n, -1, 0, false);
+}
+
+static bool qcom_qg_good_ocv(struct qcom_qg_chip *chip)
+{
+	unsigned int status;
+	u16 raw;
+
+	lockdep_assert_held(&chip->lock);
+
+	if (regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status) ||
+	    !(status & QG_STATUS2_GOOD_OCV) ||
+	    qcom_qg_read_raw(chip, QG_S3_GOOD_OCV_V_DATA0_REG, &raw))
+		return false;
+
+	chip->kept_n = 0;
+	qcom_qg_event(chip, NULL, 0, -1, qcom_qg_raw_to_uv(raw),
+		      ktime_ms_delta(ktime_get_boottime(), chip->fifo_time) >= QG_JUMP_AFTER_MS);
+
+	return true;
+}
+
+static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
+{
+	struct qcom_qg_chip *chip = data;
+	struct qg_sample fifo[QG_FIFO_MAX];
+	ktime_t now = ktime_get_boottime();
+	s64 delta, nominal;
+	int n;
+
+	guard(mutex)(&chip->lock);
+
+	if (chip->suspended)
+		qcom_qg_good_ocv(chip);
+
+	delta = ktime_ms_delta(now, chip->fifo_time);
+	chip->fifo_time = now;
+
+	qcom_qg_flush_kept(chip);
+
+	n = qcom_qg_read_fifo(chip, fifo, 0);
+	if (n < 0)
+		return IRQ_HANDLED;
+
 	nominal = (s64)n * fifo[0].count * fifo[0].interval_ms;
 	if (abs(nominal - delta) >= div_s64(nominal, 10))
 		delta = -1;
 
 	qcom_qg_event(chip, fifo, n, delta, 0, false);
-
-	return IRQ_HANDLED;
-
-err:
-	dev_err_ratelimited(chip->dev, "Failed to read the FIFO: %d\n", ret);
 
 	return IRQ_HANDLED;
 }
@@ -1023,6 +1112,7 @@ static int qcom_qg_suspend(struct device *dev)
 
 	chip->suspended = true;
 	regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status);
+	qcom_qg_keep_fifo(chip);
 
 	return 0;
 }
@@ -1041,7 +1131,8 @@ static int qcom_qg_resume(struct device *dev)
 
 	scoped_guard(mutex, &chip->lock) {
 		chip->suspended = false;
-		qcom_qg_good_ocv(chip);
+		if (!qcom_qg_good_ocv(chip))
+			qcom_qg_flush_kept(chip);
 	}
 
 	enable_irq(chip->irq[QG_IRQ_GOOD_OCV]);
