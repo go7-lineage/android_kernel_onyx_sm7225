@@ -106,6 +106,7 @@ struct qcom_qg_chip {
 	int ocv_uv;
 	int cc_soc;
 	bool estimating;
+	bool suspended;
 	bool cycles_known;
 	u16 cycles[QG_CYCLE_BUCKETS];
 	u8 cycle_start[QG_CYCLE_BUCKETS];
@@ -113,7 +114,13 @@ struct qcom_qg_chip {
 	int cycle_last;
 };
 
-static const char * const qcom_qg_irq_names[] = { "fifo-done", "good-ocv", "vbat-empty" };
+enum { QG_IRQ_FIFO_DONE, QG_IRQ_GOOD_OCV, QG_IRQ_VBAT_EMPTY };
+
+static const char * const qcom_qg_irq_names[] = {
+	[QG_IRQ_FIFO_DONE] = "fifo-done",
+	[QG_IRQ_GOOD_OCV] = "good-ocv",
+	[QG_IRQ_VBAT_EMPTY] = "vbat-empty",
+};
 
 static int qcom_qg_read_raw(struct qcom_qg_chip *chip, u8 offset, u16 *raw)
 {
@@ -418,6 +425,22 @@ static void qcom_qg_event(struct qcom_qg_chip *chip, const struct qg_sample *fif
 	qcom_qg_count_cycles(chip, false);
 }
 
+static void qcom_qg_good_ocv(struct qcom_qg_chip *chip)
+{
+	unsigned int status;
+	u16 raw;
+
+	lockdep_assert_held(&chip->lock);
+
+	if (regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status) ||
+	    !(status & QG_STATUS2_GOOD_OCV) ||
+	    qcom_qg_read_raw(chip, QG_S3_GOOD_OCV_V_DATA0_REG, &raw))
+		return;
+
+	qcom_qg_event(chip, NULL, 0, -1, qcom_qg_raw_to_uv(raw),
+		      ktime_ms_delta(ktime_get_boottime(), chip->fifo_time) >= QG_JUMP_AFTER_MS);
+}
+
 static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
 {
 	struct qcom_qg_chip *chip = data;
@@ -429,6 +452,9 @@ static irqreturn_t qcom_qg_fifo_done(int irq, void *data)
 	int ret;
 
 	guard(mutex)(&chip->lock);
+
+	if (chip->suspended)
+		qcom_qg_good_ocv(chip);
 
 	delta = ktime_ms_delta(now, chip->fifo_time);
 	chip->fifo_time = now;
@@ -474,25 +500,13 @@ err:
 	return IRQ_HANDLED;
 }
 
-static void qcom_qg_good_ocv(struct qcom_qg_chip *chip)
+static irqreturn_t qcom_qg_good_ocv_irq(int irq, void *data)
 {
-	unsigned int status;
-	u16 raw;
+	struct qcom_qg_chip *chip = data;
 
 	guard(mutex)(&chip->lock);
 
-	if (regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status) ||
-	    !(status & QG_STATUS2_GOOD_OCV) ||
-	    qcom_qg_read_raw(chip, QG_S3_GOOD_OCV_V_DATA0_REG, &raw))
-		return;
-
-	qcom_qg_event(chip, NULL, 0, -1, qcom_qg_raw_to_uv(raw),
-		      ktime_ms_delta(ktime_get_boottime(), chip->fifo_time) >= QG_JUMP_AFTER_MS);
-}
-
-static irqreturn_t qcom_qg_good_ocv_irq(int irq, void *data)
-{
-	qcom_qg_good_ocv(data);
+	qcom_qg_good_ocv(chip);
 
 	return IRQ_HANDLED;
 }
@@ -687,7 +701,9 @@ static int qcom_qg_setup_soc(struct platform_device *pdev, struct qcom_qg_chip *
 static int qcom_qg_request_irqs(struct qcom_qg_chip *chip)
 {
 	static const irq_handler_t handlers[] = {
-		qcom_qg_fifo_done, qcom_qg_good_ocv_irq, qcom_qg_vbat_empty,
+		[QG_IRQ_FIFO_DONE] = qcom_qg_fifo_done,
+		[QG_IRQ_GOOD_OCV] = qcom_qg_good_ocv_irq,
+		[QG_IRQ_VBAT_EMPTY] = qcom_qg_vbat_empty,
 	};
 	struct dentry *debugfs;
 	unsigned int i;
@@ -992,15 +1008,21 @@ static int qcom_qg_probe(struct platform_device *pdev)
 static int qcom_qg_suspend(struct device *dev)
 {
 	struct qcom_qg_chip *chip = dev_get_drvdata(dev);
-	unsigned int i, status;
+	unsigned int status;
 
 	if (!chip->estimating)
 		return 0;
 
+	disable_irq(chip->irq[QG_IRQ_GOOD_OCV]);
+	if (device_may_wakeup(dev)) {
+		enable_irq_wake(chip->irq[QG_IRQ_FIFO_DONE]);
+		enable_irq_wake(chip->irq[QG_IRQ_VBAT_EMPTY]);
+	}
+
+	guard(mutex)(&chip->lock);
+
+	chip->suspended = true;
 	regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status);
-	if (device_may_wakeup(dev))
-		for (i = 0; i < ARRAY_SIZE(chip->irq); i++)
-			enable_irq_wake(chip->irq[i]);
 
 	return 0;
 }
@@ -1008,15 +1030,21 @@ static int qcom_qg_suspend(struct device *dev)
 static int qcom_qg_resume(struct device *dev)
 {
 	struct qcom_qg_chip *chip = dev_get_drvdata(dev);
-	unsigned int i;
 
 	if (!chip->estimating)
 		return 0;
 
-	if (device_may_wakeup(dev))
-		for (i = 0; i < ARRAY_SIZE(chip->irq); i++)
-			disable_irq_wake(chip->irq[i]);
-	qcom_qg_good_ocv(chip);
+	if (device_may_wakeup(dev)) {
+		disable_irq_wake(chip->irq[QG_IRQ_FIFO_DONE]);
+		disable_irq_wake(chip->irq[QG_IRQ_VBAT_EMPTY]);
+	}
+
+	scoped_guard(mutex, &chip->lock) {
+		chip->suspended = false;
+		qcom_qg_good_ocv(chip);
+	}
+
+	enable_irq(chip->irq[QG_IRQ_GOOD_OCV]);
 
 	return 0;
 }
