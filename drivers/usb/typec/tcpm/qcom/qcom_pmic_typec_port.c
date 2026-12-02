@@ -10,6 +10,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -158,9 +159,12 @@
 #define PMIC_TYPEC_LEGACY_CABLE_IRQ			0x6
 #define PMIC_TYPEC_TRY_SNK_SRC_IRQ			0x7
 
+#define PMIC_TYPEC_WAKEUP_MS				2000
+
 struct pmic_typec_port_irq_data {
 	int				virq;
 	int				irq;
+	bool				wake;
 	struct pmic_typec_port		*pmic_typec_port;
 };
 
@@ -239,6 +243,7 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 	u32 misc_stat;
 	bool vbus_change = false;
 	bool cc_change = false;
+	bool wakeup = false;
 	unsigned long flags;
 	int ret;
 
@@ -253,16 +258,21 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 	switch (irq_data->virq) {
 	case PMIC_TYPEC_VBUS_IRQ:
 		vbus_change = true;
+		wakeup = true;
 		break;
 	case PMIC_TYPEC_CC_STATE_IRQ:
 	case PMIC_TYPEC_ATTACH_DETACH_IRQ:
 		if (!pmic_typec_port->debouncing_cc)
 			cc_change = true;
+		wakeup = true;
 		break;
 	}
 
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+
+	if (wakeup)
+		pm_wakeup_event(pmic_typec_port->dev, PMIC_TYPEC_WAKEUP_MS);
 
 	if (vbus_change)
 		tcpm_vbus_change(pmic_typec_port->tcpm_port);
@@ -635,6 +645,26 @@ done:
 	(TYPEC_STATE_MACHINE_CHANGE_INT_EN | TYPEC_VBUS_ERROR_INT_EN | \
 	 TYPEC_DEBOUNCE_DONE_INT_EN)
 
+static void qcom_pmic_typec_port_set_wake(struct pmic_typec_port *pmic_typec_port,
+					  bool on)
+{
+	struct pmic_typec_port_irq_data *irq_data = pmic_typec_port->irq_data;
+	int i;
+
+	for (i = 0; i < pmic_typec_port->nr_irqs; i++, irq_data++) {
+		if (irq_data->virq != PMIC_TYPEC_CC_STATE_IRQ &&
+		    irq_data->virq != PMIC_TYPEC_ATTACH_DETACH_IRQ)
+			continue;
+
+		if (on && !irq_data->wake) {
+			irq_data->wake = !enable_irq_wake(irq_data->irq);
+		} else if (!on && irq_data->wake) {
+			disable_irq_wake(irq_data->irq);
+			irq_data->wake = false;
+		}
+	}
+}
+
 static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 				      struct tcpm_port *tcpm_port)
 {
@@ -682,6 +712,9 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
 		enable_irq(pmic_typec_port->irq_data[i].irq);
 
+	if (device_may_wakeup(pmic_typec_port->dev))
+		qcom_pmic_typec_port_set_wake(pmic_typec_port, true);
+
 done:
 	if (ret)
 		disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
@@ -693,6 +726,8 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 {
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	int i;
+
+	qcom_pmic_typec_port_set_wake(pmic_typec_port, false);
 
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
 		disable_irq(pmic_typec_port->irq_data[i].irq);
@@ -758,6 +793,10 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 		if (ret)
 			return ret;
 	}
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
 
 	tcpm->pmic_typec_port = pmic_typec_port;
 
