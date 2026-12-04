@@ -762,8 +762,17 @@
 		data-role = "dual";
 		self-powered;
 
-		typec-power-opmode = "default";
-		pd-disable;
+		source-pdos = <PDO_FIXED(5000, 1500,
+					 PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
+
+		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP)>;
+
+		op-sink-microwatt = <10000000>;
 
 		ports {
 			#address-cells = <1>;
