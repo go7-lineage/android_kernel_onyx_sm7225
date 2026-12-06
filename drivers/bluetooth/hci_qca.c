@@ -28,6 +28,7 @@
 #include <linux/of.h>
 #include <linux/acpi.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
@@ -161,6 +162,7 @@ struct qca_data {
 	struct work_struct ws_awake_device;
 	struct work_struct ws_rx_vote_off;
 	struct work_struct ws_tx_vote_off;
+	struct work_struct ws_uart_release;
 	struct work_struct ctrl_memdump_evt;
 	struct delayed_work ctrl_memdump_timeout;
 	struct qca_memdump_info *qca_memdump;
@@ -169,6 +171,8 @@ struct qca_data {
 	wait_queue_head_t suspend_wait_q;
 	enum qca_memdump_states memdump_state;
 	struct mutex hci_memdump_lock;
+	struct mutex uart_pm_lock;
+	bool uart_released;
 
 	u16 fw_version;
 	u16 controller_id;
@@ -280,23 +284,59 @@ static const char *qca_get_rampatch_name(struct hci_uart *hu)
 	}
 }
 
-static void __serial_clock_on(struct tty_struct *tty)
+static struct device *qca_uart_dev(struct hci_uart *hu)
 {
-	/* TODO: Some chipset requires to enable UART clock on client
-	 * side to save power consumption or manual work is required.
-	 * Please put your code to control UART clock here if needed
-	 */
+	return hu->serdev ? hu->serdev->ctrl->host : NULL;
 }
 
-static void __serial_clock_off(struct tty_struct *tty)
+static void qca_uart_release(struct hci_uart *hu)
 {
-	/* TODO: Some chipset requires to disable UART clock on client
-	 * side to save power consumption or manual work is required.
-	 * Please put your code to control UART clock off here if needed
-	 */
+	struct qca_data *qca = hu->priv;
+	struct device *dev = qca_uart_dev(hu);
+
+	if (!dev || !device_can_wakeup(dev) || !pm_runtime_enabled(dev))
+		return;
+
+	mutex_lock(&qca->uart_pm_lock);
+	if (!qca->uart_released && !qca->tx_vote && !qca->rx_vote &&
+	    !test_bit(QCA_IBS_DISABLED, &qca->flags) &&
+	    !test_bit(QCA_SUSPENDING, &qca->flags) &&
+	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags) &&
+	    !test_bit(QCA_BT_OFF, &qca->flags) &&
+	    test_bit(HCI_UART_PROTO_READY, &hu->flags) &&
+	    test_bit(HCI_UP, &hu->hdev->flags)) {
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+		pm_runtime_put(&hu->serdev->ctrl->dev);
+		qca->uart_released = true;
+	}
+	mutex_unlock(&qca->uart_pm_lock);
 }
 
-/* serial_clock_vote needs to be called with the ibs lock held */
+static void qca_uart_acquire(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+	struct device *dev = qca_uart_dev(hu);
+	int ret;
+
+	if (!dev)
+		return;
+
+	mutex_lock(&qca->uart_pm_lock);
+	if (qca->uart_released) {
+		ret = pm_runtime_get_sync(&hu->serdev->ctrl->dev);
+		if (ret >= 0)
+			ret = pm_runtime_get_sync(dev);
+		else
+			pm_runtime_get_noresume(dev);
+		if (ret < 0)
+			dev_err(&hu->serdev->dev, "Failed to resume UART: %d\n",
+				ret);
+		qca->uart_released = false;
+	}
+	mutex_unlock(&qca->uart_pm_lock);
+}
+
 static void serial_clock_vote(unsigned long vote, struct hci_uart *hu)
 {
 	struct qca_data *qca = hu->priv;
@@ -344,9 +384,9 @@ static void serial_clock_vote(unsigned long vote, struct hci_uart *hu)
 
 	if (new_vote != old_vote) {
 		if (new_vote)
-			__serial_clock_on(hu->tty);
+			qca_uart_acquire(hu);
 		else
-			__serial_clock_off(hu->tty);
+			qca_uart_release(hu);
 
 		BT_DBG("Vote serial clock %s(%s)", str_true_false(new_vote),
 		       str_true_false(vote));
@@ -476,6 +516,14 @@ static void qca_wq_serial_tx_clock_vote_off(struct work_struct *work)
 	serial_clock_vote(HCI_IBS_TX_VOTE_CLOCK_OFF, hu);
 }
 
+static void qca_wq_uart_release(struct work_struct *work)
+{
+	struct qca_data *qca = container_of(work, struct qca_data,
+					    ws_uart_release);
+
+	qca_uart_release(qca->hu);
+}
+
 static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 {
 	struct qca_data *qca = timer_container_of(qca, t, tx_idle_timer);
@@ -596,6 +644,7 @@ static int qca_open(struct hci_uart *hu)
 	skb_queue_head_init(&qca->rx_memdump_q);
 	spin_lock_init(&qca->hci_ibs_lock);
 	mutex_init(&qca->hci_memdump_lock);
+	mutex_init(&qca->uart_pm_lock);
 	qca->workqueue = alloc_ordered_workqueue("qca_wq", 0);
 	if (!qca->workqueue) {
 		BT_ERR("QCA Workqueue not initialized properly");
@@ -607,6 +656,7 @@ static int qca_open(struct hci_uart *hu)
 	INIT_WORK(&qca->ws_awake_device, qca_wq_awake_device);
 	INIT_WORK(&qca->ws_rx_vote_off, qca_wq_serial_rx_clock_vote_off);
 	INIT_WORK(&qca->ws_tx_vote_off, qca_wq_serial_tx_clock_vote_off);
+	INIT_WORK(&qca->ws_uart_release, qca_wq_uart_release);
 	INIT_WORK(&qca->ctrl_memdump_evt, qca_controller_memdump);
 	INIT_DELAYED_WORK(&qca->ctrl_memdump_timeout,
 			  qca_controller_memdump_timeout);
@@ -1083,6 +1133,7 @@ static void qca_controller_memdump(struct work_struct *work)
 			 */
 			set_bit(QCA_IBS_DISABLED, &qca->flags);
 			set_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+			qca_uart_acquire(hu);
 			dump = (void *) skb->data;
 			qca_memdump->ram_dump_size = __le32_to_cpu(dump->dump_size);
 			if (!(qca_memdump->ram_dump_size)) {
@@ -1622,6 +1673,7 @@ static void qca_hw_error(struct hci_dev *hdev, u8 code)
 
 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
 	set_bit(QCA_HW_ERROR_EVENT, &qca->flags);
+	qca_uart_acquire(hu);
 	bt_dev_info(hdev, "mem_dump_status: %d", qca->memdump_state);
 
 	if (qca->memdump_state == QCA_MEMDUMP_IDLE) {
@@ -1703,6 +1755,7 @@ static void qca_reset(struct hci_dev *hdev)
 	struct qca_data *qca = hu->priv;
 
 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+	qca_uart_acquire(hu);
 	if (qca->memdump_state == QCA_MEMDUMP_IDLE) {
 		set_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
 		qca_send_crashbuffer(hu);
@@ -1957,6 +2010,7 @@ static int qca_setup(struct hci_uart *hu)
 	clear_bit(QCA_ROM_FW, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
+	qca_uart_acquire(hu);
 
 	/* Enable controller to do both LE scan and BR/EDR inquiry
 	 * simultaneously.
@@ -2260,6 +2314,8 @@ static void qca_power_shutdown(struct hci_uart *hu)
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
 	qca_flush(hu);
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+
+	qca_uart_acquire(hu);
 
 	/* Non-serdev device usually is powered by external power
 	 * and don't need additional action in driver for power down
@@ -2686,6 +2742,7 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	u32 wait_timeout = 0;
 
 	set_bit(QCA_SUSPENDING, &qca->flags);
+	qca_uart_acquire(hu);
 
 	/* if BT SoC is running with default firmware then it does not
 	 * support in-band sleep
@@ -2783,6 +2840,7 @@ static int __maybe_unused qca_suspend(struct device *dev)
 
 error:
 	clear_bit(QCA_SUSPENDING, &qca->flags);
+	queue_work(qca->workqueue, &qca->ws_uart_release);
 
 	return ret;
 }
@@ -2795,6 +2853,7 @@ static int __maybe_unused qca_resume(struct device *dev)
 	struct qca_data *qca = hu->priv;
 
 	clear_bit(QCA_SUSPENDING, &qca->flags);
+	queue_work(qca->workqueue, &qca->ws_uart_release);
 
 	return 0;
 }
