@@ -24,6 +24,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: TCON that has to be running before frames are sent.
 
+  onyx,touchscreen:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Touchscreen that may wake the system while the display is on.
+
   display-supply:
     description: Panel source/gate driver rails (VPOS/VNEG, VGH/VGL).
 
@@ -47,6 +51,7 @@ examples:
         compatible = "onyx,go7-epd";
         onyx,dsi = <&mdss_dsi0>;
         onyx,tcon = <&tcon>;
+        onyx,touchscreen = <&touchscreen>;
         display-supply = <&epd_vposneg>;
         vcom-supply = <&epd_vcom>;
         v3p3-supply = <&epd_v3p3>;
