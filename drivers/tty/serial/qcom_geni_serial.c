@@ -137,6 +137,7 @@ struct qcom_geni_serial_port {
 	unsigned int tx_remaining;
 	unsigned int tx_queued;
 	bool tx_dma_stale;
+	bool started;
 	int wakeup_irq;
 	bool rx_tx_swap;
 	bool cts_rts_swap;
@@ -216,6 +217,12 @@ static void qcom_geni_serial_config_port(struct uart_port *uport, int cfg_flags)
 	}
 }
 
+static bool qcom_geni_serial_clocked(struct uart_port *uport)
+{
+	return pm_runtime_active(uport->dev) &&
+	       !pm_runtime_status_suspended(uport->dev);
+}
+
 static unsigned int qcom_geni_serial_get_mctrl(struct uart_port *uport)
 {
 	unsigned int mctrl = TIOCM_DSR | TIOCM_CAR;
@@ -223,7 +230,7 @@ static unsigned int qcom_geni_serial_get_mctrl(struct uart_port *uport)
 
 	if (uart_console(uport)) {
 		mctrl |= TIOCM_CTS;
-	} else {
+	} else if (qcom_geni_serial_clocked(uport)) {
 		geni_ios = readl(uport->membase + SE_GENI_IOS);
 		if (!(geni_ios & IO2_DATA_IN))
 			mctrl |= TIOCM_CTS;
@@ -238,7 +245,7 @@ static void qcom_geni_serial_set_mctrl(struct uart_port *uport,
 	u32 uart_manual_rfr = 0;
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	if (uart_console(uport))
+	if (uart_console(uport) || !qcom_geni_serial_clocked(uport))
 		return;
 
 	if (mctrl & TIOCM_LOOP)
@@ -626,6 +633,9 @@ static void handle_rx_uart(struct uart_port *uport, u32 bytes)
 
 static unsigned int qcom_geni_serial_tx_empty(struct uart_port *uport)
 {
+	if (!qcom_geni_serial_clocked(uport))
+		return TIOCSER_TEMT;
+
 	return !readl(uport->membase + SE_GENI_TX_FIFO_STATUS);
 }
 
@@ -633,7 +643,8 @@ static void qcom_geni_serial_flush_buffer_dma(struct uart_port *uport)
 {
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	qcom_geni_serial_stop_tx_dma(uport);
+	if (qcom_geni_serial_clocked(uport))
+		qcom_geni_serial_stop_tx_dma(uport);
 	port->tx_remaining = 0;
 	port->tx_queued = 0;
 }
@@ -1165,9 +1176,12 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 
 static void qcom_geni_serial_shutdown(struct uart_port *uport)
 {
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+
 	disable_irq(uport->irq);
 
 	uart_port_lock_irq(uport);
+	port->started = false;
 	qcom_geni_serial_stop_tx(uport);
 	qcom_geni_serial_stop_rx(uport);
 
@@ -1261,6 +1275,7 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
 
 	uart_port_lock_irq(uport);
 	qcom_geni_serial_start_rx(uport);
+	port->started = true;
 	uart_port_unlock_irq(uport);
 
 	enable_irq(uport->irq);
@@ -1857,6 +1872,11 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (port->wakeup_irq > 0) {
+		pm_runtime_set_autosuspend_delay(uport->dev, 500);
+		pm_runtime_use_autosuspend(uport->dev);
+	}
+
 	return 0;
 }
 
@@ -1872,20 +1892,59 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
 	uart_remove_one_port(drv, &port->uport);
 }
 
+static void qcom_geni_serial_rpm_stop_rx(struct uart_port *uport)
+{
+	disable_irq(uport->irq);
+
+	uart_port_lock_irq(uport);
+	qcom_geni_serial_stop_rx(uport);
+	uart_port_unlock_irq(uport);
+}
+
+static void qcom_geni_serial_rpm_start_rx(struct uart_port *uport)
+{
+	uart_port_lock_irq(uport);
+	qcom_geni_serial_start_rx(uport);
+	uart_port_unlock_irq(uport);
+
+	enable_irq(uport->irq);
+}
+
 static int __maybe_unused qcom_geni_serial_runtime_suspend(struct device *dev)
 {
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
+	int ret;
 
-	return geni_serial_resources_off(uport);
+	if (port->started) {
+		if (qcom_geni_serial_main_active(uport)) {
+			pm_runtime_mark_last_busy(dev);
+			return -EBUSY;
+		}
+		qcom_geni_serial_rpm_stop_rx(uport);
+	}
+
+	ret = geni_serial_resources_off(uport);
+	if (ret && port->started)
+		qcom_geni_serial_rpm_start_rx(uport);
+
+	return ret;
 }
 
 static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
 {
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
+	int ret;
 
-	return geni_serial_resources_on(uport);
+	ret = geni_serial_resources_on(uport);
+	if (ret)
+		return ret;
+
+	if (port->started)
+		qcom_geni_serial_rpm_start_rx(uport);
+
+	return 0;
 }
 
 static int qcom_geni_serial_suspend(struct device *dev)
