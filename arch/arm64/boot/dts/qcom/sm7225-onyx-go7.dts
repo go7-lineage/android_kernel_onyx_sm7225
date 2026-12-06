@@ -284,8 +284,8 @@
 
 		vreg_l3a: ldo3 {
 			regulator-name = "vreg_l3a";
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3300000>;
+			regulator-min-microvolt = <3080000>;
+			regulator-max-microvolt = <3080000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
