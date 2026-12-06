@@ -146,6 +146,7 @@
 		compatible = "onyx,go7-epd";
 		onyx,dsi = <&mdss_dsi0>;
 		onyx,tcon = <&tcon>;
+		onyx,touchscreen = <&touchscreen>;
 		display-supply = <&epd_vposneg>;
 		vcom-supply = <&epd_vcom>;
 		v3p3-supply = <&epd_v3p3>;
@@ -635,7 +636,7 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
-	touchscreen@55 {
+	touchscreen: touchscreen@55 {
 		compatible = "istaric,is5662";
 		reg = <0x55>;
 		interrupts-extended = <&tlmm 22 IRQ_TYPE_LEVEL_LOW>;
