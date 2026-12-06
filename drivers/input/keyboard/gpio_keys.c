@@ -30,6 +30,8 @@
 #include <linux/spinlock.h>
 #include <dt-bindings/input/gpio-keys.h>
 
+#define GPIO_KEYS_WAKE_HOLD_MS	1000
+
 struct gpio_button_data {
 	const struct gpio_keys_button *button;
 	struct input_dev *input;
@@ -386,8 +388,10 @@ static void gpio_keys_debounce_event(struct gpio_button_data *bdata)
 	gpio_keys_gpio_report_event(bdata);
 	input_sync(bdata->input);
 
-	if (bdata->button->wakeup)
+	if (bdata->button->wakeup) {
 		pm_relax(bdata->input->dev.parent);
+		pm_wakeup_event(bdata->input->dev.parent, GPIO_KEYS_WAKE_HOLD_MS);
+	}
 }
 
 static void gpio_keys_gpio_work_func(struct work_struct *work)
@@ -471,7 +475,7 @@ static irqreturn_t gpio_keys_irq_isr(int irq, void *dev_id)
 
 	if (!bdata->key_pressed) {
 		if (bdata->button->wakeup)
-			pm_wakeup_event(bdata->input->dev.parent, 0);
+			pm_wakeup_event(bdata->input->dev.parent, GPIO_KEYS_WAKE_HOLD_MS);
 
 		input_report_key(input, *bdata->code, 1);
 		input_sync(input);
