@@ -14,6 +14,8 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -38,6 +40,7 @@
 #define IS_CMD_REPORT_DESC	0x2e
 
 #define IS_MAX_SLOTS		10
+#define IS_WAKE_HOLD_MS		1000
 
 struct is5662 {
 	struct i2c_client *client;
@@ -52,6 +55,7 @@ struct is5662 {
 	u16 res_x, res_y;
 	u32 screen_x, screen_y, finger_flag;
 	bool slow_reset;
+	bool kept;
 	int irq;
 };
 
@@ -309,6 +313,7 @@ static irqreturn_t is_irq(int irq, void *data)
 	u8 n, pens = 0;
 	u32 f, i;
 
+	pm_wakeup_event(&ts->client->dev, IS_WAKE_HOLD_MS);
 	if (!ts->touch_addr || is_read(ts, ts->touch_addr, b, ts->report_size))
 		return IRQ_HANDLED;
 	if (!get_unaligned_le16(b) || !is_frame_ok(b, ts->report_size)) {
@@ -491,6 +496,10 @@ static int is_probe(struct i2c_client *client)
 	ret = devm_request_threaded_irq(dev, ts->irq, NULL, is_irq, IRQF_ONESHOT, "istaric", ts);
 	if (ret)
 		goto err_power;
+	device_set_wakeup_capable(dev, true);
+	ret = devm_pm_set_wake_irq(dev, ts->irq);
+	if (ret)
+		goto err_power;
 	return 0;
 
 err_power:
@@ -502,6 +511,9 @@ static int is_suspend(struct device *dev)
 {
 	struct is5662 *ts = dev_get_drvdata(dev);
 
+	ts->kept = device_may_wakeup(dev);
+	if (ts->kept)
+		return 0;
 	disable_irq(ts->irq);
 	gpiod_set_value_cansleep(ts->rst, 1);
 	is_power(ts, false);
@@ -513,6 +525,8 @@ static int is_resume(struct device *dev)
 	struct is5662 *ts = dev_get_drvdata(dev);
 	int i;
 
+	if (ts->kept)
+		return 0;
 	gpiod_set_value_cansleep(ts->rst, 0);
 	is_power(ts, true);
 	usleep_range(10000, 10100);
