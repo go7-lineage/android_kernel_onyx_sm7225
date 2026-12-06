@@ -6,6 +6,7 @@
  * no stylus support as I don't have one to test with
  */
 
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -41,6 +42,7 @@
 
 #define IS_MAX_SLOTS		10
 #define IS_WAKE_HOLD_MS		1000
+#define IS_RESUME_WAIT_MS	1000
 
 struct is5662 {
 	struct i2c_client *client;
@@ -56,6 +58,7 @@ struct is5662 {
 	u32 screen_x, screen_y, finger_flag;
 	bool slow_reset;
 	bool kept;
+	struct completion resumed;
 	int irq;
 };
 
@@ -314,6 +317,8 @@ static irqreturn_t is_irq(int irq, void *data)
 	u32 f, i;
 
 	pm_wakeup_event(&ts->client->dev, IS_WAKE_HOLD_MS);
+	if (!wait_for_completion_timeout(&ts->resumed, msecs_to_jiffies(IS_RESUME_WAIT_MS)))
+		return IRQ_HANDLED;
 	if (!ts->touch_addr || is_read(ts, ts->touch_addr, b, ts->report_size))
 		return IRQ_HANDLED;
 	if (!get_unaligned_le16(b) || !is_frame_ok(b, ts->report_size)) {
@@ -418,6 +423,8 @@ static int is_probe(struct i2c_client *client)
 		return -ENOMEM;
 	ts->client = client;
 	ts->irq = client->irq;
+	init_completion(&ts->resumed);
+	complete_all(&ts->resumed);
 	ts->buf = devm_kzalloc(dev, IS_BUF_SIZE, GFP_KERNEL);
 	if (!ts->buf)
 		return -ENOMEM;
@@ -512,8 +519,10 @@ static int is_suspend(struct device *dev)
 	struct is5662 *ts = dev_get_drvdata(dev);
 
 	ts->kept = device_may_wakeup(dev);
-	if (ts->kept)
+	if (ts->kept) {
+		reinit_completion(&ts->resumed);
 		return 0;
+	}
 	disable_irq(ts->irq);
 	gpiod_set_value_cansleep(ts->rst, 1);
 	is_power(ts, false);
@@ -525,8 +534,10 @@ static int is_resume(struct device *dev)
 	struct is5662 *ts = dev_get_drvdata(dev);
 	int i;
 
-	if (ts->kept)
+	if (ts->kept) {
+		complete_all(&ts->resumed);
 		return 0;
+	}
 	gpiod_set_value_cansleep(ts->rst, 0);
 	is_power(ts, true);
 	usleep_range(10000, 10100);
