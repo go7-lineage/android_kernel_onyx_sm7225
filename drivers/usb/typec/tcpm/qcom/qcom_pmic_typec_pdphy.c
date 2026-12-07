@@ -5,9 +5,11 @@
 
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -102,6 +104,11 @@ struct pmic_typec_pdphy {
 	struct work_struct		receive_work;
 	struct regulator		*vdd_pdphy;
 	spinlock_t			lock;		/* Register atomicity */
+	struct mutex			power_lock;
+	bool				started;
+	bool				rx_on;
+	bool				powered;
+	u8				roles;
 };
 
 static void qcom_pmic_typec_pdphy_reset_on(struct pmic_typec_pdphy *pmic_typec_pdphy)
@@ -298,32 +305,6 @@ done:
 	return ret;
 }
 
-static int qcom_pmic_typec_pdphy_pd_transmit(struct tcpc_dev *tcpc,
-					     enum tcpm_transmit_type type,
-					     const struct pd_message *msg,
-					     unsigned int negotiated_rev)
-{
-	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
-	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
-	struct device *dev = pmic_typec_pdphy->dev;
-	int ret;
-
-	if (msg) {
-		ret = qcom_pmic_typec_pdphy_pd_transmit_payload(pmic_typec_pdphy,
-								type, msg,
-								negotiated_rev);
-	} else {
-		ret = qcom_pmic_typec_pdphy_pd_transmit_signal(pmic_typec_pdphy,
-							       type,
-							       negotiated_rev);
-	}
-
-	if (ret)
-		dev_dbg(dev, "pd_transmit: type %x result %d\n", type, ret);
-
-	return ret;
-}
-
 static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec_pdphy)
 {
 	struct device *dev = pmic_typec_pdphy->dev;
@@ -405,52 +386,6 @@ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
-{
-	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
-	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
-	unsigned long flags;
-	int ret;
-
-	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
-
-	ret = regmap_write(pmic_typec_pdphy->regmap,
-			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, !on);
-
-	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
-
-	dev_dbg(pmic_typec_pdphy->dev, "set_pd_rx: %s\n", str_on_off(on));
-
-	return ret;
-}
-
-static int qcom_pmic_typec_pdphy_set_roles(struct tcpc_dev *tcpc, bool attached,
-					   enum typec_role power_role,
-					   enum typec_data_role data_role)
-{
-	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
-	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
-	struct device *dev = pmic_typec_pdphy->dev;
-	unsigned long flags;
-	int ret;
-
-	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
-
-	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
-				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
-				 MSG_CONFIG_PORT_DATA_ROLE |
-				 MSG_CONFIG_PORT_POWER_ROLE,
-				 (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
-				 (power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0));
-
-	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
-
-	dev_dbg(dev, "pdphy_set_roles: data_role_host=%d power_role_src=%d\n",
-		data_role, power_role);
-
-	return ret;
-}
-
 static int qcom_pmic_typec_pdphy_enable(struct pmic_typec_pdphy *pmic_typec_pdphy)
 {
 	struct device *dev = pmic_typec_pdphy->dev;
@@ -508,30 +443,211 @@ done:
 	return ret;
 }
 
-static int qcom_pmic_typec_pdphy_start(struct pmic_typec *tcpm,
-				       struct tcpm_port *tcpm_port)
+static int qcom_pmic_typec_pdphy_write_roles(struct pmic_typec_pdphy *pmic_typec_pdphy)
 {
-	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+
+	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
+				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+				 MSG_CONFIG_PORT_DATA_ROLE |
+				 MSG_CONFIG_PORT_POWER_ROLE,
+				 pmic_typec_pdphy->roles);
+
+	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_write_rx(struct pmic_typec_pdphy *pmic_typec_pdphy, bool on)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+
+	ret = regmap_write(pmic_typec_pdphy->regmap,
+			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, !on);
+
+	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_power_on(struct pmic_typec_pdphy *pmic_typec_pdphy)
+{
 	int i;
 	int ret;
+
+	if (pmic_typec_pdphy->powered)
+		return 0;
 
 	ret = regulator_enable(pmic_typec_pdphy->vdd_pdphy);
 	if (ret)
 		return ret;
 
-	pmic_typec_pdphy->tcpm_port = tcpm_port;
-
 	ret = pmic_typec_pdphy_reset(pmic_typec_pdphy);
 	if (ret)
-		goto err_disable_vdd_pdhy;
+		goto err_disable_vdd_pdphy;
+
+	ret = qcom_pmic_typec_pdphy_write_roles(pmic_typec_pdphy);
+	if (ret)
+		goto err_disable_vdd_pdphy;
 
 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
 		enable_irq(pmic_typec_pdphy->irq_data[i].irq);
 
+	pmic_typec_pdphy->powered = true;
+
 	return 0;
 
-err_disable_vdd_pdhy:
+err_disable_vdd_pdphy:
 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+
+	return ret;
+}
+
+static void qcom_pmic_typec_pdphy_power_off(struct pmic_typec_pdphy *pmic_typec_pdphy)
+{
+	int i;
+
+	if (!pmic_typec_pdphy->powered)
+		return;
+
+	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
+
+	cancel_work_sync(&pmic_typec_pdphy->reset_work);
+
+	qcom_pmic_typec_pdphy_disable(pmic_typec_pdphy);
+
+	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+
+	pmic_typec_pdphy->powered = false;
+}
+
+static int qcom_pmic_typec_pdphy_apply_rx(struct pmic_typec_pdphy *pmic_typec_pdphy)
+{
+	bool on = pmic_typec_pdphy->started && pmic_typec_pdphy->rx_on;
+	int ret = 0;
+
+	if (on) {
+		ret = qcom_pmic_typec_pdphy_power_on(pmic_typec_pdphy);
+		if (ret)
+			return ret;
+	}
+
+	if (pmic_typec_pdphy->powered)
+		ret = qcom_pmic_typec_pdphy_write_rx(pmic_typec_pdphy, on);
+
+	if (!on)
+		qcom_pmic_typec_pdphy_power_off(pmic_typec_pdphy);
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+	int ret;
+
+	mutex_lock(&pmic_typec_pdphy->power_lock);
+
+	pmic_typec_pdphy->rx_on = on;
+	ret = qcom_pmic_typec_pdphy_apply_rx(pmic_typec_pdphy);
+
+	mutex_unlock(&pmic_typec_pdphy->power_lock);
+
+	dev_dbg(pmic_typec_pdphy->dev, "set_pd_rx: %s\n", str_on_off(on));
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_set_roles(struct tcpc_dev *tcpc, bool attached,
+					   enum typec_role power_role,
+					   enum typec_data_role data_role)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+	struct device *dev = pmic_typec_pdphy->dev;
+	int ret = 0;
+
+	mutex_lock(&pmic_typec_pdphy->power_lock);
+
+	pmic_typec_pdphy->roles = (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
+				  (power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0);
+
+	if (pmic_typec_pdphy->powered)
+		ret = qcom_pmic_typec_pdphy_write_roles(pmic_typec_pdphy);
+
+	mutex_unlock(&pmic_typec_pdphy->power_lock);
+
+	dev_dbg(dev, "pdphy_set_roles: data_role_host=%d power_role_src=%d\n",
+		data_role, power_role);
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_pd_transmit(struct tcpc_dev *tcpc,
+					     enum tcpm_transmit_type type,
+					     const struct pd_message *msg,
+					     unsigned int negotiated_rev)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+	struct device *dev = pmic_typec_pdphy->dev;
+	int ret = 0;
+
+	mutex_lock(&pmic_typec_pdphy->power_lock);
+
+	if (pmic_typec_pdphy->started && !pmic_typec_pdphy->powered) {
+		ret = qcom_pmic_typec_pdphy_power_on(pmic_typec_pdphy);
+		if (!ret)
+			ret = qcom_pmic_typec_pdphy_write_rx(pmic_typec_pdphy,
+							     pmic_typec_pdphy->rx_on);
+	}
+
+	if (!ret && msg) {
+		ret = qcom_pmic_typec_pdphy_pd_transmit_payload(pmic_typec_pdphy,
+								type, msg,
+								negotiated_rev);
+	} else if (!ret) {
+		ret = qcom_pmic_typec_pdphy_pd_transmit_signal(pmic_typec_pdphy,
+							       type,
+							       negotiated_rev);
+	}
+
+	mutex_unlock(&pmic_typec_pdphy->power_lock);
+
+	if (ret)
+		dev_dbg(dev, "pd_transmit: type %x result %d\n", type, ret);
+
+	return ret;
+}
+
+static int qcom_pmic_typec_pdphy_start(struct pmic_typec *tcpm,
+				       struct tcpm_port *tcpm_port)
+{
+	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+	int ret;
+
+	pmic_typec_pdphy->tcpm_port = tcpm_port;
+
+	mutex_lock(&pmic_typec_pdphy->power_lock);
+
+	pmic_typec_pdphy->started = true;
+	ret = qcom_pmic_typec_pdphy_power_on(pmic_typec_pdphy);
+	if (!ret)
+		ret = qcom_pmic_typec_pdphy_apply_rx(pmic_typec_pdphy);
+	if (ret) {
+		qcom_pmic_typec_pdphy_power_off(pmic_typec_pdphy);
+		pmic_typec_pdphy->started = false;
+	}
+
+	mutex_unlock(&pmic_typec_pdphy->power_lock);
 
 	return ret;
 }
@@ -539,16 +655,13 @@ err_disable_vdd_pdhy:
 static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
 {
 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
-	int i;
 
-	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
-		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
+	mutex_lock(&pmic_typec_pdphy->power_lock);
 
-	cancel_work_sync(&pmic_typec_pdphy->reset_work);
+	pmic_typec_pdphy->started = false;
+	qcom_pmic_typec_pdphy_power_off(pmic_typec_pdphy);
 
-	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
-
-	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+	mutex_unlock(&pmic_typec_pdphy->power_lock);
 }
 
 int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
@@ -584,6 +697,7 @@ int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
 	pmic_typec_pdphy->nr_irqs = res->nr_irqs;
 	pmic_typec_pdphy->irq_data = irq_data;
 	spin_lock_init(&pmic_typec_pdphy->lock);
+	mutex_init(&pmic_typec_pdphy->power_lock);
 	INIT_WORK(&pmic_typec_pdphy->reset_work, qcom_pmic_typec_pdphy_sig_reset_work);
 
 	for (i = 0; i < res->nr_irqs; i++, irq_data++) {
@@ -595,6 +709,7 @@ int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
 		irq_data->irq = irq;
 		irq_data->virq = res->irq_params[i].virq;
 
+		irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
 		ret = devm_request_threaded_irq(dev, irq, NULL,
 						qcom_pmic_typec_pdphy_isr,
 						IRQF_ONESHOT | IRQF_NO_AUTOEN,
