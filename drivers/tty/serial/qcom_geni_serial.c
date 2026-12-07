@@ -14,6 +14,7 @@
 #include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -1864,6 +1865,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 			ida_free(&port_ida, uport->line);
 			return ret;
 		}
+		pinctrl_pm_select_sleep_state(&pdev->dev);
 	}
 
 	devm_pm_runtime_enable(port->se.dev);
