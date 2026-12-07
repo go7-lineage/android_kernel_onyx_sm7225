@@ -315,8 +315,10 @@ static irqreturn_t is_irq(int irq, void *data)
 	const u8 *slot = NULL, *xs = NULL, *ys = NULL, *ps = NULL;
 	u8 n, pens = 0;
 	u32 f, i;
+	bool woke;
 
 	pm_wakeup_event(&ts->client->dev, IS_WAKE_HOLD_MS);
+	woke = !completion_done(&ts->resumed);
 	if (!wait_for_completion_timeout(&ts->resumed, msecs_to_jiffies(IS_RESUME_WAIT_MS)))
 		return IRQ_HANDLED;
 	if (!ts->touch_addr || is_read(ts, ts->touch_addr, b, ts->report_size))
@@ -352,6 +354,17 @@ static irqreturn_t is_irq(int irq, void *data)
 
 		input_event(ts->input, EV_ABS, ABS_MT_SLOT, slot ? slot[i] : i);
 		if (!pressure) {
+			if (woke && (x || y)) {
+				u16 tx = x, ty = y;
+
+				is_transform(ts, &tx, &ty);
+				input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+				input_event(ts->input, EV_ABS, ABS_MT_POSITION_X, tx);
+				input_event(ts->input, EV_ABS, ABS_MT_POSITION_Y, ty);
+				input_event(ts->input, EV_KEY, BTN_TOUCH, 1);
+				input_event(ts->input, EV_ABS, ABS_MT_PRESSURE, 1);
+				input_sync(ts->input);
+			}
 			input_event(ts->input, EV_KEY, BTN_TOUCH, 0);
 			input_event(ts->input, EV_ABS, ABS_MT_PRESSURE, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
@@ -555,7 +568,19 @@ static int is_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(is_pm_ops, is_suspend, is_resume);
+static int is_resume_early(struct device *dev)
+{
+	struct is5662 *ts = dev_get_drvdata(dev);
+
+	if (ts->kept)
+		complete_all(&ts->resumed);
+	return 0;
+}
+
+static const struct dev_pm_ops is_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(is_suspend, is_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, is_resume_early)
+};
 
 static const struct of_device_id is_of_match[] = {
 	{ .compatible = "istaric,is5662" },
