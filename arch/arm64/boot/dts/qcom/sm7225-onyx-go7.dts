@@ -898,6 +898,11 @@
 	};
 };
 
+&qup_uart1_rx {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
 &qupv3_id_0 {
 	status = "okay";
 };
