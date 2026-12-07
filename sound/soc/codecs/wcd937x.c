@@ -109,7 +109,7 @@ struct wcd937x_priv {
 };
 
 static const char * const wcd937x_supplies[] = {
-	"vdd-rxtx", "vdd-px", "vdd-mic-bias", "vdd-buck",
+	"vdd-rxtx", "vdd-px", "vdd-mic-bias",
 };
 
 static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
@@ -2198,7 +2198,7 @@ static const struct snd_soc_dapm_widget wcd937x_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
 			    SND_SOC_DAPM_POST_PMD),
 
-	SND_SOC_DAPM_SUPPLY("VDD_BUCK", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-buck", 0, 0),
 	SND_SOC_DAPM_SUPPLY_S("CLS_H_PORT", 1, SND_SOC_NOPM, 0, 0, NULL, 0),
 
 	/* RX widgets */
@@ -2368,7 +2368,7 @@ static const struct snd_soc_dapm_route wcd937x_audio_map[] = {
 	{ "ADC2 MUX", "INP3", "AMIC3" },
 	{ "ADC2 MUX", "INP2", "AMIC2" },
 
-	{ "IN1_HPHL", NULL, "VDD_BUCK" },
+	{ "IN1_HPHL", NULL, "vdd-buck" },
 	{ "IN1_HPHL", NULL, "CLS_H_PORT" },
 	{ "RX1", NULL, "IN1_HPHL" },
 	{ "RDAC1", NULL, "RX1" },
@@ -2376,7 +2376,7 @@ static const struct snd_soc_dapm_route wcd937x_audio_map[] = {
 	{ "HPHL PGA", NULL, "HPHL_RDAC" },
 	{ "HPHL", NULL, "HPHL PGA" },
 
-	{ "IN2_HPHR", NULL, "VDD_BUCK" },
+	{ "IN2_HPHR", NULL, "vdd-buck" },
 	{ "IN2_HPHR", NULL, "CLS_H_PORT" },
 	{ "RX2", NULL, "IN2_HPHR" },
 	{ "RDAC2", NULL, "RX2" },
@@ -2384,7 +2384,7 @@ static const struct snd_soc_dapm_route wcd937x_audio_map[] = {
 	{ "HPHR PGA", NULL, "HPHR_RDAC" },
 	{ "HPHR", NULL, "HPHR PGA" },
 
-	{ "IN3_AUX", NULL, "VDD_BUCK" },
+	{ "IN3_AUX", NULL, "vdd-buck" },
 	{ "IN3_AUX", NULL, "CLS_H_PORT" },
 	{ "RX3", NULL, "IN3_AUX" },
 	{ "RDAC4", NULL, "RX3" },
