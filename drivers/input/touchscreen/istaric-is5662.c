@@ -43,6 +43,16 @@
 #define IS_MAX_SLOTS		10
 #define IS_WAKE_HOLD_MS		1000
 #define IS_RESUME_WAIT_MS	1000
+#define IS_WAKE_LOG_FRAMES	5
+
+static bool wake_log;
+module_param(wake_log, bool, 0644);
+MODULE_PARM_DESC(wake_log, "log the first touch frames after a wake (diagnostic)");
+
+static unsigned int suspend_mode;
+module_param(suspend_mode, uint, 0644);
+MODULE_PARM_DESC(suspend_mode,
+		 "suspend without wakeup: 0 reset and power off, 1 stay powered with the IRQ off, 2 stay powered with the IRQ on (diagnostic)");
 
 struct is5662 {
 	struct i2c_client *client;
@@ -58,6 +68,8 @@ struct is5662 {
 	u32 screen_x, screen_y, finger_flag;
 	bool slow_reset;
 	bool kept;
+	unsigned int smode;
+	unsigned int log_frames;
 	struct completion resumed;
 	int irq;
 };
@@ -315,13 +327,25 @@ static irqreturn_t is_irq(int irq, void *data)
 	const u8 *slot = NULL, *xs = NULL, *ys = NULL, *ps = NULL;
 	u8 n, pens = 0;
 	u32 f, i;
-	bool woke;
+	bool woke, log = false;
+	int ret;
 
 	pm_wakeup_event(&ts->client->dev, IS_WAKE_HOLD_MS);
 	woke = !completion_done(&ts->resumed);
 	if (!wait_for_completion_timeout(&ts->resumed, msecs_to_jiffies(IS_RESUME_WAIT_MS)))
 		return IRQ_HANDLED;
-	if (!ts->touch_addr || is_read(ts, ts->touch_addr, b, ts->report_size))
+	if (woke && wake_log)
+		ts->log_frames = IS_WAKE_LOG_FRAMES;
+	if (!ts->touch_addr)
+		return IRQ_HANDLED;
+	ret = is_read(ts, ts->touch_addr, b, ts->report_size);
+	if (ts->log_frames) {
+		ts->log_frames--;
+		log = true;
+		dev_info(&ts->client->dev, "wake frame%s: read %d, %*ph\n",
+			 woke ? " (woke)" : "", ret, 8, b);
+	}
+	if (ret)
 		return IRQ_HANDLED;
 	if (!get_unaligned_le16(b) || !is_frame_ok(b, ts->report_size)) {
 		dev_dbg(&ts->client->dev, "bad report\n");
@@ -351,6 +375,10 @@ static irqreturn_t is_irq(int irq, void *data)
 	for (i = 0; i < n; i++) {
 		u16 x = get_unaligned_le16(xs + 2 * i), y = get_unaligned_le16(ys + 2 * i);
 		u16 pressure = get_unaligned_le16(ps + 2 * i);
+
+		if (log)
+			dev_info(&ts->client->dev, "touch %u: slot %u pressure %u at %u,%u\n", i,
+				 slot ? slot[i] : i, pressure, x, y);
 
 		input_event(ts->input, EV_ABS, ABS_MT_SLOT, slot ? slot[i] : i);
 		if (!pressure) {
@@ -532,11 +560,16 @@ static int is_suspend(struct device *dev)
 	struct is5662 *ts = dev_get_drvdata(dev);
 
 	ts->kept = device_may_wakeup(dev);
+	ts->smode = ts->kept ? 0 : suspend_mode;
 	if (ts->kept) {
 		reinit_completion(&ts->resumed);
 		return 0;
 	}
+	if (ts->smode == 2)
+		return 0;
 	disable_irq(ts->irq);
+	if (ts->smode == 1)
+		return 0;
 	gpiod_set_value_cansleep(ts->rst, 1);
 	is_power(ts, false);
 	return 0;
@@ -549,6 +582,12 @@ static int is_resume(struct device *dev)
 
 	if (ts->kept) {
 		complete_all(&ts->resumed);
+		return 0;
+	}
+	if (ts->smode == 2)
+		return 0;
+	if (ts->smode == 1) {
+		enable_irq(ts->irq);
 		return 0;
 	}
 	gpiod_set_value_cansleep(ts->rst, 0);
