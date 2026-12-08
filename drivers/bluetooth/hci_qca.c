@@ -2017,9 +2017,6 @@ static int qca_setup(struct hci_uart *hu)
 	 */
 	hci_set_quirk(hdev, HCI_QUIRK_SIMULTANEOUS_DISCOVERY);
 
-	if (soc_type == QCA_WCN3988)
-		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_COMMANDS);
-
 	switch (soc_type) {
 	case QCA_QCA2066:
 		soc_name = "qca2066";
