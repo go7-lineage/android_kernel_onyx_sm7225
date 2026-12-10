@@ -266,21 +266,6 @@ static int fp9931_check_powergood(struct regulator_dev *rdev)
 	return gpiod_get_value_cansleep(data->pgood_gpio);
 }
 
-static int fp9931_get_voltage_sel(struct regulator_dev *rdev)
-{
-	struct fp9931_data *data = rdev_get_drvdata(rdev);
-	int ret;
-
-	ret = pm_runtime_resume_and_get(data->dev);
-	if (ret < 0)
-		return ret;
-
-	ret = regulator_get_voltage_sel_regmap(rdev);
-	pm_runtime_put_autosuspend(data->dev);
-
-	return ret;
-}
-
 static int fp9931_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
 {
 	struct fp9931_data *data = rdev_get_drvdata(rdev);
@@ -344,7 +329,7 @@ static const struct regulator_ops fp9931_vcom_ops = {
 	.disable = fp9931_clear_enable,
 	.is_enabled = fp9931_check_powergood,
 	.set_voltage_sel = fp9931_set_voltage_sel,
-	.get_voltage_sel = fp9931_get_voltage_sel,
+	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 };
 
 static const struct regulator_ops fp9931_vposneg_ops = {
@@ -353,7 +338,7 @@ static const struct regulator_ops fp9931_vposneg_ops = {
 	/* gets enabled by enabling vcom, too */
 	.is_enabled = fp9931_check_powergood,
 	.set_voltage_sel = fp9931_set_voltage_sel,
-	.get_voltage_sel = fp9931_get_voltage_sel,
+	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 };
 
 static const struct regulator_desc regulators[] = {
