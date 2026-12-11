@@ -92,6 +92,8 @@ struct venus_resources {
 	bool vcodec_power_with_core;
 	//TODO: upstream
 	bool dec_set_secure_mode;
+	//TODO: upstream
+	bool dec_extradata_addr;
 	const char * const resets[VIDC_RESETS_NUM_MAX];
 	unsigned int resets_num;
 	enum hfi_version hfi_version;

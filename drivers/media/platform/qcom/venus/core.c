@@ -1163,6 +1163,7 @@ static const struct venus_resources sm6350_res = {
 	.vcodec_num = 1,
 	.vcodec_power_with_core = true,
 	.dec_set_secure_mode = true,
+	.dec_extradata_addr = true,
 	.hfi_version = HFI_VERSION_6XX,
 	.vpu_version = VPU_VERSION_IRIS2_1,
 	.num_vpp_pipes = 1,

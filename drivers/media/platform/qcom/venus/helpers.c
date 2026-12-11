@@ -118,6 +118,9 @@ int venus_helper_queue_dpb_bufs(struct venus_inst *inst)
 		fdata.alloc_len = buf->size;
 		fdata.device_addr = buf->da;
 		fdata.buffer_type = buf->type;
+		//TODO: upstream
+		if (inst->core->res->dec_extradata_addr)
+			fdata.extradata_addr = buf->da;
 
 		if (buf->owned_by == FIRMWARE)
 			continue;
@@ -530,6 +533,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 			fdata.buffer_type = inst->opb_buftype;
 		fdata.filled_len = 0;
 		fdata.offset = 0;
+		//TODO: upstream
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    inst->core->res->dec_extradata_addr)
+			fdata.extradata_addr = fdata.device_addr;
 	}
 
 	return hfi_session_process_buf(inst, &fdata);
