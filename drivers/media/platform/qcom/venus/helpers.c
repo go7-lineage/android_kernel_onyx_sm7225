@@ -373,6 +373,13 @@ EXPORT_SYMBOL_GPL(venus_helper_intbufs_alloc);
 
 int venus_helper_intbufs_free(struct venus_inst *inst)
 {
+	if (inst->params_va)
+		dma_free_attrs(inst->core->dev, inst->params_size, inst->params_va,
+			       inst->params_da, DMA_ATTR_WRITE_COMBINE);
+	inst->params_va = NULL;
+	inst->params_len = 0;
+	inst->params_busy = false;
+
 	return intbufs_unset_buffers(inst);
 }
 EXPORT_SYMBOL_GPL(venus_helper_intbufs_free);
@@ -498,6 +505,84 @@ void venus_helper_get_ts_metadata(struct venus_inst *inst, u64 timestamp_us,
 }
 EXPORT_SYMBOL_GPL(venus_helper_get_ts_metadata);
 
+//TODO: upstream
+static bool hevc_has_slice(const u8 *p, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i + 3 < len; i++) {
+		if (p[i] || p[i + 1] || p[i + 2] != 1)
+			continue;
+
+		if (((p[i + 3] >> 1) & 0x3f) < 32)
+			return true;
+
+		i += 3;
+	}
+
+	return false;
+}
+
+static bool vdec_hold_params(struct venus_inst *inst, struct vb2_buffer *vb,
+			     struct hfi_frame_data *fdata)
+{
+	u32 off = vb->planes[0].data_offset;
+	u32 len = vb2_get_plane_payload(vb, 0);
+	const u8 *p;
+
+	if (!inst->core->res->dec_hevc_params_with_frame ||
+	    inst->fmt_out->pixfmt != V4L2_PIX_FMT_HEVC)
+		return false;
+
+	if (len <= off || inst->params_busy || fdata->flags & HFI_BUFFERFLAG_EOS)
+		return false;
+
+	len -= off;
+	if (!inst->params_len && len > SZ_8K)
+		return false;
+
+	p = vb2_plane_vaddr(vb, 0);
+	if (!p)
+		return false;
+
+	p += off;
+
+	if (len <= SZ_8K && !hevc_has_slice(p, len)) {
+		if (!inst->params_va) {
+			inst->params_size = ALIGN(vb2_plane_size(vb, 0) + SZ_64K, SZ_4K);
+			inst->params_va = dma_alloc_attrs(inst->core->dev, inst->params_size,
+							  &inst->params_da, GFP_KERNEL,
+							  DMA_ATTR_WRITE_COMBINE);
+			if (!inst->params_va)
+				return false;
+		}
+
+		if (inst->params_len + len > SZ_64K)
+			return false;
+
+		memcpy(inst->params_va + inst->params_len, p, len);
+		inst->params_len += len;
+
+		return true;
+	}
+
+	if (!inst->params_len || inst->params_len + len > inst->params_size)
+		return false;
+
+	memcpy(inst->params_va + inst->params_len, p, len);
+
+	fdata->device_addr = inst->params_da;
+	fdata->alloc_len = inst->params_size;
+	fdata->filled_len = inst->params_len + len;
+	fdata->offset = 0;
+
+	inst->params_len = 0;
+	inst->params_tag = vb->index;
+	inst->params_busy = true;
+
+	return false;
+}
+
 static int
 session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
@@ -522,8 +607,15 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
 
-		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
+			if (vdec_hold_params(inst, vb, &fdata)) {
+				v4l2_m2m_src_buf_remove_by_buf(inst->m2m_ctx, vbuf);
+				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+				return 0;
+			}
+
 			put_ts_metadata(inst, vbuf);
+		}
 
 		venus_pm_load_scale(inst);
 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {

@@ -94,6 +94,8 @@ struct venus_resources {
 	bool dec_set_secure_mode;
 	//TODO: upstream
 	bool dec_extradata_addr;
+	//TODO: upstream
+	bool dec_hevc_params_with_frame;
 	const char * const resets[VIDC_RESETS_NUM_MAX];
 	unsigned int resets_num;
 	enum hfi_version hfi_version;
@@ -530,6 +532,13 @@ struct venus_inst {
 	unsigned int pic_struct;
 	bool next_buf_last;
 	bool drain_active;
+	//TODO: upstream
+	void *params_va;
+	dma_addr_t params_da;
+	size_t params_size;
+	u32 params_len;
+	u32 params_tag;
+	bool params_busy;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
 };
