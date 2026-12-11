@@ -1286,6 +1286,12 @@
 	status = "okay";
 };
 
+&venus {
+	firmware-name = "qcom/sm7225/onyx-go7/venus.mbn";
+
+	status = "okay";
+};
+
 &wifi {
 	vdd-0.8-cx-mx-supply = <&vreg_l4a>;
 	vdd-1.8-xo-supply = <&vreg_l7a>;
