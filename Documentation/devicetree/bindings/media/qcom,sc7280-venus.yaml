@@ -18,7 +18,9 @@ allOf:
 
 properties:
   compatible:
-    const: qcom,sc7280-venus
+    enum:
+      - qcom,sc7280-venus
+      - qcom,sm6350-venus # TODO: upstream
 
   power-domains:
     minItems: 2
