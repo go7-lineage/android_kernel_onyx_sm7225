@@ -1579,6 +1579,26 @@ static bool venus_cpu_idle_and_pc_ready(struct venus_hfi_device *hdev)
 	return false;
 }
 
+//TODO: upstream
+static void venus_dump_idle_status(struct venus_hfi_device *hdev)
+{
+	struct venus_core *core = hdev->core;
+	u32 cpu_status;
+
+	if (IS_IRIS2(core) || IS_IRIS2_1(core) || IS_AR50_LITE(core))
+		cpu_status = readl(core->wrapper_tz_base + WRAPPER_TZ_CPU_STATUS_V6);
+	else
+		cpu_status = readl(core->wrapper_base + WRAPPER_CPU_STATUS);
+
+	dev_err(core->dev, "cpu status %#x, ctrl status %#x\n", cpu_status,
+		readl(core->cpu_cs_base + CPU_CS_SCIACMDARG0));
+
+	if (IS_IRIS2(core) || IS_IRIS2_1(core))
+		dev_err(core->dev, "core power status %#x, control %#x\n",
+			readl(core->wrapper_base + WRAPPER_CORE_POWER_STATUS_V6),
+			readl(core->wrapper_base + WRAPPER_CORE_POWER_CONTROL_V6));
+}
+
 static int venus_suspend_3xx(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
@@ -1616,6 +1636,7 @@ static int venus_suspend_3xx(struct venus_core *core)
 				 1500, 100 * 1500);
 	if (ret) {
 		dev_err(dev, "wait for cpu and video core idle fail (%d)\n", ret);
+		venus_dump_idle_status(hdev);
 		return ret;
 	}
 
@@ -1627,8 +1648,11 @@ static int venus_suspend_3xx(struct venus_core *core)
 
 	ret = readx_poll_timeout(venus_cpu_idle_and_pc_ready, hdev, val, val,
 				 1500, 100 * 1500);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "wait for power collapse ready fail (%d)\n", ret);
+		venus_dump_idle_status(hdev);
 		return ret;
+	}
 
 power_off:
 	mutex_lock(&hdev->lock);
