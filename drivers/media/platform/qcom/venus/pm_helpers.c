@@ -705,6 +705,9 @@ static int acquire_core(struct venus_inst *inst)
 
 	inst->core_acquired = true;
 
+	if (core->res->vcodec_power_with_core)
+		return 0;
+
 	if (inst->clk_data.core_id & VIDC_CORE_ID_1) {
 		if (core->core0_usage_count++)
 			return 0;
@@ -730,6 +733,9 @@ static int release_core(struct venus_inst *inst)
 
 	if (!inst->core_acquired)
 		return 0;
+
+	if (core->res->vcodec_power_with_core)
+		goto done;
 
 	if (inst->clk_data.core_id & VIDC_CORE_ID_1) {
 		if (--core->core0_usage_count)
@@ -1038,9 +1044,18 @@ static int core_power_v4(struct venus_core *core, int on)
 		}
 
 		ret = core_clks_enable(core);
+		//TODO: upstream
+		if (!ret && core->res->vcodec_power_with_core) {
+			ret = poweron_coreid(core, VIDC_CORE_ID_1);
+			if (ret < 0)
+				core_clks_disable(core);
+		}
 		if (ret < 0 && pmctrl)
 			pm_runtime_put_sync(pmctrl);
 	} else {
+		if (core->res->vcodec_power_with_core)
+			poweroff_coreid(core, VIDC_CORE_ID_1);
+
 		/* Drop the performance state vote */
 		if (core->opp_pmdomain)
 			dev_pm_opp_set_rate(dev, 0);
