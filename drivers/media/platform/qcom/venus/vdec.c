@@ -1268,7 +1268,7 @@ static int vdec_stop_output(struct venus_inst *inst)
 {
 	int ret = 0;
 
-	inst->params_busy = false;
+	WRITE_ONCE(inst->params_busy, false);
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
@@ -1466,8 +1466,8 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	} else {
 		vbuf->sequence = inst->sequence_out++;
 		//TODO: upstream
-		if (inst->params_busy && inst->params_tag == tag)
-			inst->params_busy = false;
+		if (READ_ONCE(inst->params_busy) && READ_ONCE(inst->params_tag) == tag)
+			WRITE_ONCE(inst->params_busy, false);
 	}
 
 	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);

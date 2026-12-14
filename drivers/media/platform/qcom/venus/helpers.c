@@ -534,11 +534,11 @@ static bool vdec_hold_params(struct venus_inst *inst, struct vb2_buffer *vb,
 	    inst->fmt_out->pixfmt != V4L2_PIX_FMT_HEVC)
 		return false;
 
-	if (len <= off || inst->params_busy || fdata->flags & HFI_BUFFERFLAG_EOS)
+	if (len <= off || READ_ONCE(inst->params_busy) || fdata->flags & HFI_BUFFERFLAG_EOS)
 		return false;
 
 	len -= off;
-	if (!inst->params_len && len > SZ_8K)
+	if (!inst->params_len && len > SZ_64K)
 		return false;
 
 	p = vb2_plane_vaddr(vb, 0);
@@ -547,7 +547,7 @@ static bool vdec_hold_params(struct venus_inst *inst, struct vb2_buffer *vb,
 
 	p += off;
 
-	if (len <= SZ_8K && !hevc_has_slice(p, len)) {
+	if (len <= SZ_64K && !hevc_has_slice(p, len)) {
 		if (!inst->params_va) {
 			inst->params_size = ALIGN(vb2_plane_size(vb, 0) + SZ_64K, SZ_4K);
 			inst->params_va = dma_alloc_attrs(inst->core->dev, inst->params_size,
@@ -566,7 +566,7 @@ static bool vdec_hold_params(struct venus_inst *inst, struct vb2_buffer *vb,
 		return true;
 	}
 
-	if (!inst->params_len || inst->params_len + len > inst->params_size)
+	if (!inst->params_len || len > inst->params_size - inst->params_len)
 		return false;
 
 	memcpy(inst->params_va + inst->params_len, p, len);
@@ -576,9 +576,8 @@ static bool vdec_hold_params(struct venus_inst *inst, struct vb2_buffer *vb,
 	fdata->filled_len = inst->params_len + len;
 	fdata->offset = 0;
 
-	inst->params_len = 0;
-	inst->params_tag = vb->index;
-	inst->params_busy = true;
+	WRITE_ONCE(inst->params_tag, vb->index);
+	WRITE_ONCE(inst->params_busy, true);
 
 	return false;
 }
@@ -590,6 +589,7 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
+	int ret;
 
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
@@ -631,7 +631,17 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 			fdata.extradata_addr = fdata.device_addr;
 	}
 
-	return hfi_session_process_buf(inst, &fdata);
+	ret = hfi_session_process_buf(inst, &fdata);
+
+	if (fdata.buffer_type == HFI_BUFFER_INPUT && inst->params_va &&
+	    fdata.device_addr == inst->params_da) {
+		if (ret)
+			WRITE_ONCE(inst->params_busy, false);
+		else
+			inst->params_len = 0;
+	}
+
+	return ret;
 }
 
 static bool is_dynamic_bufmode(struct venus_inst *inst)
