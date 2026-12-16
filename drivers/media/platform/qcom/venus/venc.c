@@ -1102,8 +1102,6 @@ static int venc_queue_setup(struct vb2_queue *q,
 		if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 		    sizes[0] < inst->output_buf_size)
 			return -EINVAL;
-
-		return 0;
 	}
 
 	if (test_bit(0, &core->sys_error)) {
@@ -1130,6 +1128,18 @@ static int venc_queue_setup(struct vb2_queue *q,
 	ret = venc_pm_put(inst, false);
 	if (ret)
 		return ret;
+
+	//TODO: upstream
+	if (*num_planes) {
+		num = vb2_get_num_buffers(q) + *num_buffers;
+
+		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+			inst->num_input_bufs = num;
+		else
+			inst->num_output_bufs = num;
+
+		return 0;
+	}
 
 	switch (q->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:

@@ -956,8 +956,6 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 		    sizes[0] < output_buf_size)
 			return -EINVAL;
-
-		return 0;
 	}
 
 	if (test_bit(0, &core->sys_error)) {
@@ -985,6 +983,33 @@ static int vdec_queue_setup(struct vb2_queue *q,
 	ret = vdec_pm_put(inst, false);
 	if (ret)
 		return ret;
+
+	//TODO: upstream
+	if (*num_planes) {
+		unsigned int had = vb2_get_num_buffers(q);
+
+		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+			inst->num_input_bufs = had + *num_buffers;
+			inst->num_output_bufs = out_num;
+		} else {
+			inst->num_output_bufs = had + *num_buffers;
+			if (!had) {
+				inst->output_buf_size =
+					venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+								 inst->width,
+								 inst->height);
+				if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+					inst->output2_buf_size = inst->output_buf_size;
+			}
+
+			mutex_lock(&inst->lock);
+			if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
+				inst->codec_state = VENUS_DEC_STATE_STOPPED;
+			mutex_unlock(&inst->lock);
+		}
+
+		return 0;
+	}
 
 	switch (q->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
