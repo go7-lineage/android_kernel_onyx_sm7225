@@ -1286,6 +1286,11 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	//TODO: upstream
+	ret = venc_init_session(inst);
+	if (ret)
+		goto put_power;
+
 	ret = venus_pm_acquire_core(inst);
 	if (ret)
 		goto put_power;
