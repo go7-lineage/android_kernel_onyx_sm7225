@@ -578,6 +578,9 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		else
 			fdata.device_addr = 0xdeadb000;
 
+		//TODO: upstream
+		fdata.alloc_len = SZ_4K;
+
 		ret = hfi_session_process_buf(inst, &fdata);
 
 		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
