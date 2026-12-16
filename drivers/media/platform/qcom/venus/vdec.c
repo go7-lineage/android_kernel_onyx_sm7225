@@ -1394,7 +1394,6 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
 
 	vdec_pm_get_put(inst);
 
@@ -1407,7 +1406,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		vbuf->field = V4L2_FIELD_NONE;
 		vb2_set_plane_payload(vb, 0, 0);
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
-		v4l2_event_queue_fh(&inst->fh, &eos);
+		//TODO: upstream
 		inst->next_buf_last = false;
 		mutex_unlock(&inst->lock);
 		return;
