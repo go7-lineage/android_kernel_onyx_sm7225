@@ -1654,6 +1654,7 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	struct venus_core *core = inst->core;
+	struct venus_buffer *buf, *n;
 	int ret;
 
 	mutex_lock(&inst->lock);
@@ -1674,7 +1675,9 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 		venus_helper_free_dpb_bufs(inst);
 
 		venus_pm_load_scale(inst);
-		INIT_LIST_HEAD(&inst->registeredbufs);
+		//TODO: upstream
+		list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list)
+			list_del_init(&buf->reg_list);
 	}
 
 	venus_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
