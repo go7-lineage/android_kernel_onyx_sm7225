@@ -683,6 +683,20 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	//TODO: upstream
+	if (IS_V6(inst->core)) {
+		struct hfi_framesize blur = {
+			.buffer_type = HFI_BUFFER_INPUT,
+			.width = inst->width,
+			.height = inst->height,
+		};
+
+		ptype = HFI_PROPERTY_CONFIG_VENC_BLUR_FRAME_SIZE;
+		ret = hfi_session_set_property(inst, ptype, &blur);
+		if (ret)
+			return ret;
+	}
+
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
 	frate.framerate = inst->fps * (1 << 16);
