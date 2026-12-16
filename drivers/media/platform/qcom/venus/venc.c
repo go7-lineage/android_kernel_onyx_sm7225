@@ -1167,9 +1167,10 @@ static int venc_queue_setup(struct vb2_queue *q,
 		*num_planes = inst->fmt_cap->num_planes;
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
+		//TODO: upstream
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
+						    ALIGN(inst->width, 128),
+						    ALIGN(inst->height, 32));
 		sizes[0] = max(sizes[0], inst->output_buf_size);
 		inst->output_buf_size = sizes[0];
 		break;
