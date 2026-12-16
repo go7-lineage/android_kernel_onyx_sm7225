@@ -328,6 +328,11 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	venc_try_fmt_common(inst, f);
 
+	//TODO: upstream
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		pixmp->plane_fmt[0].sizeimage = max(pixmp->plane_fmt[0].sizeimage,
+						    inst->output_buf_size);
+
 	return 0;
 }
 
