@@ -936,7 +936,10 @@ static int vdec_queue_setup(struct vb2_queue *q,
 	int ret = 0;
 
 	if (*num_planes) {
-		unsigned int output_buf_size = venus_helper_get_opb_size(inst);
+		//TODO: upstream
+		unsigned int output_buf_size =
+			venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+						 inst->width, inst->height);
 
 		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
 		    *num_planes != inst->fmt_out->num_planes)
@@ -1001,6 +1004,9 @@ static int vdec_queue_setup(struct vb2_queue *q,
 						    inst->width,
 						    inst->height);
 		inst->output_buf_size = sizes[0];
+		//TODO: upstream
+		if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+			inst->output2_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
 
