@@ -680,6 +680,11 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
+	//TODO: upstream
+	mutex_lock(&inst->lock);
+	if (inst->state != INST_UNINIT && hfi_session_deinit(inst))
+		hfi_session_abort(inst);
+	mutex_unlock(&inst->lock);
 	hfi_session_destroy(inst);
 	v4l2_fh_del(&inst->fh, filp);
 	v4l2_fh_exit(&inst->fh);
