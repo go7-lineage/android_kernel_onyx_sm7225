@@ -784,7 +784,10 @@ int venus_helper_get_bufreq(struct venus_inst *inst, u32 type,
 
 	memset(req, 0, sizeof(*req));
 
-	if (type == HFI_BUFFER_OUTPUT || type == HFI_BUFFER_OUTPUT2)
+	//TODO: upstream
+	if (type == HFI_BUFFER_OUTPUT || type == HFI_BUFFER_OUTPUT2 ||
+	    (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+	     type == HFI_BUFFER_INTERNAL_SCRATCH_1(ver)))
 		hfi_bufreq_set_count_min(req, ver, inst->fw_min_cnt);
 
 	ret = platform_get_bufreq(inst, type, req);

@@ -1070,6 +1070,18 @@ static int vdec_verify_conf(struct venus_inst *inst)
 	return 0;
 }
 
+//TODO: upstream
+static unsigned int vdec_num_dpb_bufs(struct venus_inst *inst)
+{
+	struct hfi_buffer_requirements bufreq;
+
+	if (inst->opb_buftype != HFI_BUFFER_OUTPUT2 ||
+	    venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq))
+		return VB2_MAX_FRAME;
+
+	return hfi_bufreq_get_count_min(&bufreq, inst->core->res->hfi_version);
+}
+
 static int vdec_start_capture(struct venus_inst *inst)
 {
 	int ret;
@@ -1096,7 +1108,7 @@ reconfigure:
 		return ret;
 
 	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+					vdec_num_dpb_bufs(inst), VB2_MAX_FRAME);
 	if (ret)
 		return ret;
 
@@ -1196,7 +1208,7 @@ static int vdec_start_output(struct venus_inst *inst)
 		return ret;
 
 	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+					vdec_num_dpb_bufs(inst), VB2_MAX_FRAME);
 	if (ret)
 		return ret;
 
